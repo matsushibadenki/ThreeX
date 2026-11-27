@@ -14,12 +14,14 @@ pub struct StreamingView {
 pub struct RequestBudget {
     pub requests: usize,
     pub visits: usize,
+    pub bytes: u64,
 }
 impl Default for RequestBudget {
     fn default() -> Self {
         Self {
             requests: 32,
             visits: 256,
+            bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -37,15 +39,24 @@ pub fn plan(
     budget: &mut RequestBudget,
 ) -> RequestPlan {
     if let Some(hierarchy) = manifest.hierarchy() {
-        return plan_hierarchy(hierarchy, model, view, budget);
+        return plan_hierarchy(hierarchy, model, view, budget, |page| {
+            manifest.page(page).unwrap().length
+        });
     }
-    plan_hierarchy(&LodHierarchy::from_manifest(manifest), model, view, budget)
+    plan_hierarchy(
+        &LodHierarchy::from_manifest(manifest),
+        model,
+        view,
+        budget,
+        |page| manifest.page(page).unwrap().length,
+    )
 }
 fn plan_hierarchy(
     hierarchy: &LodHierarchy,
     model: &[[f32; 4]; 4],
     view: StreamingView,
     budget: &mut RequestBudget,
+    page_bytes: impl Fn(u32) -> u64,
 ) -> RequestPlan {
     let camera = BoundsView::new(&view.camera.map(f32::from_bits), view.size[0], view.size[1]);
     let threshold = f32::from_bits(view.error_pixels);
@@ -80,10 +91,15 @@ fn plan_hierarchy(
     assess(0, &mut heap);
     while let Some((_, std::cmp::Reverse(id))) = heap.pop() {
         let children = &hierarchy.nodes()[id].children;
-        if children.len() > budget.requests {
+        let bytes = children
+            .iter()
+            .map(|&c| page_bytes(hierarchy.nodes()[c].page))
+            .fold(0u64, u64::saturating_add);
+        if children.len() > budget.requests || bytes > budget.bytes {
             continue;
         }
         budget.requests -= children.len();
+        budget.bytes -= bytes;
         pages.extend(children.iter().map(|&c| hierarchy.nodes()[c].page));
         for &child in children {
             assess(child, &mut heap);
@@ -96,6 +112,32 @@ fn plan_hierarchy(
 mod tests {
     use super::*;
     use crate::asset_pages::{hierarchy_tests::fixture, tests::fixture as legacy};
+    #[test]
+    fn byte_budget_admits_siblings_only_as_a_complete_group() {
+        let (manifest, _) = fixture();
+        let tree = manifest.hierarchy().unwrap();
+        let bytes: u64 = tree.nodes()[0]
+            .children
+            .iter()
+            .map(|&child| manifest.page(tree.nodes()[child].page).unwrap().length)
+            .sum();
+        let mut budget = RequestBudget {
+            bytes: bytes - 1,
+            ..Default::default()
+        };
+        let model = threex_core::identity();
+        assert!(
+            plan(&manifest, &model, view(), &mut budget)
+                .pages
+                .is_empty()
+        );
+        assert_eq!(budget.bytes, bytes - 1);
+        budget.bytes = bytes;
+        let selection = plan(&manifest, &model, view(), &mut budget);
+        assert_eq!(selection.pages.len(), tree.nodes()[0].children.len());
+        assert_eq!(budget.bytes, 0);
+    }
+
     fn view() -> StreamingView {
         StreamingView {
             camera: bytemuck::cast::<_, [f32; 16]>(threex_core::identity()).map(f32::to_bits),
@@ -108,7 +150,11 @@ mod tests {
         let (m, _) = fixture();
         for requests in 0..10 {
             for visits in 0..10 {
-                let mut b = RequestBudget { requests, visits };
+                let mut b = RequestBudget {
+                    requests,
+                    visits,
+                    bytes: u64::MAX,
+                };
                 let p = plan(&m, &threex_core::identity(), view(), &mut b);
                 assert!(p.pages.len() <= requests && p.visited <= visits);
                 let h = m.hierarchy().unwrap();
@@ -124,6 +170,7 @@ mod tests {
         let mut b = RequestBudget {
             requests: 6,
             visits: 7,
+            bytes: 32 * 1024 * 1024,
         };
         let first = plan(&m, &threex_core::identity(), view(), &mut b);
         assert_eq!(first.pages.len(), 6);
@@ -147,6 +194,7 @@ mod tests {
         let mut b = RequestBudget {
             requests: 1,
             visits: 1,
+            bytes: 32 * 1024 * 1024,
         };
         assert_eq!(
             plan(&m, &threex_core::identity(), invalid, &mut b).pages,
@@ -178,9 +226,10 @@ mod tests {
         let mut budget = RequestBudget {
             requests: 4,
             visits: 7,
+            bytes: 32 * 1024 * 1024,
         };
         assert_eq!(
-            plan_hierarchy(&h, &threex_core::identity(), view(), &mut budget).pages,
+            plan_hierarchy(&h, &threex_core::identity(), view(), &mut budget, |_| 1).pages,
             vec![1, 4, 5, 6]
         );
     }

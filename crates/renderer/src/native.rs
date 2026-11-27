@@ -75,6 +75,11 @@ pub struct AssetDelivery {
 }
 /// A backend owns the surface and renderer, never a Document or Scene clone.
 pub trait SurfaceBackend: Send {
+    /// Logical bytes reserved by this backend's asset page pool.
+    fn asset_page_bytes(&self) -> u64 {
+        0
+    }
+
     fn asset_resident(&self, _reference: threex_core::AssetRef, _page: u32) -> bool {
         false
     }
@@ -99,10 +104,39 @@ struct Target {
     failed: Option<SurfaceFailure>,
     backend: Box<dyn SurfaceBackend>,
 }
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssetMemoryStatus {
+    pub limit_bytes: u64,
+    pub cpu_reserved_bytes: u64,
+    pub gpu_page_bytes: u64,
+}
 struct Targets {
     next: u64,
+    memory: AssetMemoryStatus,
     entries: BTreeMap<u64, Target>,
+}
+impl Default for Targets {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            memory: AssetMemoryStatus {
+                limit_bytes: 128 * 1024 * 1024,
+                cpu_reserved_bytes: 0,
+                gpu_page_bytes: 0,
+            },
+            entries: BTreeMap::new(),
+        }
+    }
+}
+impl Targets {
+    fn memory_status(&self) -> AssetMemoryStatus {
+        AssetMemoryStatus {
+            gpu_page_bytes: self.entries.values().fold(0u64, |sum, target| {
+                sum.saturating_add(target.backend.asset_page_bytes())
+            }),
+            ..self.memory
+        }
+    }
 }
 /// Shared control registry; only the worker's ordered render command receives a Scene reference.
 type SceneWake = Arc<dyn Fn() + Send + Sync>;
@@ -114,6 +148,39 @@ pub struct NativeSurfaces(
     Arc<Mutex<Option<AssetWake>>>,
 );
 impl NativeSurfaces {
+    pub fn asset_memory_status(&self) -> Result<AssetMemoryStatus, SurfaceFailure> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| SurfaceFailure::Poisoned)?
+            .memory_status())
+    }
+
+    pub fn set_asset_memory_budget(&self, limit_bytes: u64) -> Result<(), SurfaceFailure> {
+        let mut targets = self.0.lock().map_err(|_| SurfaceFailure::Poisoned)?;
+        let usage = targets.memory_status();
+        if usage
+            .cpu_reserved_bytes
+            .saturating_add(usage.gpu_page_bytes)
+            > limit_bytes
+        {
+            return Err(SurfaceFailure::Capacity);
+        }
+        targets.memory.limit_bytes = limit_bytes;
+        Ok(())
+    }
+
+    /// Reserve capacity for the CPU asset loader before starting its lanes.
+    pub fn reserve_asset_loader_memory(&self, bytes: u64) -> Result<(), SurfaceFailure> {
+        let mut targets = self.0.lock().map_err(|_| SurfaceFailure::Poisoned)?;
+        let usage = targets.memory_status();
+        if bytes.saturating_add(usage.gpu_page_bytes) > usage.limit_bytes {
+            return Err(SurfaceFailure::Capacity);
+        }
+        targets.memory.cpu_reserved_bytes = bytes;
+        Ok(())
+    }
+
     pub fn set_asset_waker(&self, wake: AssetWake) {
         if let Ok(mut signal) = self.2.lock() {
             *signal = Some(wake);
@@ -157,6 +224,7 @@ impl NativeSurfaces {
         page: Result<ValidatedPage, PageFailure>,
     ) -> Result<AssetDelivery, SurfaceFailure> {
         let mut targets = self.0.lock().map_err(|_| SurfaceFailure::Poisoned)?;
+        let usage = targets.memory_status();
         let target = targets
             .entries
             .get_mut(&handle.id)
@@ -165,6 +233,20 @@ impl NativeSurfaces {
         if let Some(failure) = target.failed {
             return Err(failure);
         }
+        let page = page.and_then(|page| {
+            if target.backend.asset_resident(manifest.reference(), level)
+                || usage
+                    .cpu_reserved_bytes
+                    .saturating_add(usage.gpu_page_bytes)
+                    .saturating_add(page.byte_len())
+                    <= usage.limit_bytes
+            {
+                Ok(page)
+            } else {
+                // Deliver capacity failure through the normal proxy/fallback path.
+                Err(PageFailure::Capacity)
+            }
+        });
         let result = target
             .backend
             .upload_asset(document, entity, manifest, level, page);
@@ -207,6 +289,19 @@ impl NativeSurfaces {
     ) -> Result<SurfaceHandle, SurfaceFailure> {
         let mut targets = self.0.lock().map_err(|_| SurfaceFailure::Poisoned)?;
         if id == 0 || (!targets.entries.contains_key(&id) && targets.entries.len() >= 16) {
+            return Err(SurfaceFailure::Capacity);
+        }
+        let usage = targets.memory_status();
+        let previous = targets
+            .entries
+            .get(&id)
+            .map_or(0, |target| target.backend.asset_page_bytes());
+        if usage
+            .cpu_reserved_bytes
+            .saturating_add(usage.gpu_page_bytes.saturating_sub(previous))
+            .saturating_add(backend.asset_page_bytes())
+            > usage.limit_bytes
+        {
             return Err(SurfaceFailure::Capacity);
         }
         let generation = targets
@@ -415,6 +510,10 @@ impl WgpuSurface {
     }
 }
 impl SurfaceBackend for WgpuSurface {
+    fn asset_page_bytes(&self) -> u64 {
+        self.renderer.asset_page_status().reserved_bytes
+    }
+
     fn asset_resident(&self, reference: threex_core::AssetRef, page: u32) -> bool {
         self.renderer.asset_pages.is_resident(reference, page)
     }

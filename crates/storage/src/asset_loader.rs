@@ -31,6 +31,7 @@ pub struct AssetLoaderStats {
     pub capacity_rejections: u64,
     pub streaming_batches: u64,
     pub streaming_reserved_requests: u64,
+    pub streaming_reserved_bytes: u64,
     pub streaming_visits: u64,
 }
 impl AssetLoaderStats {
@@ -105,7 +106,34 @@ pub(crate) struct Completion {
     pub level: u32,
     pub loaded: Loaded,
 }
-type TaskQueue = Arc<(Mutex<(Vec<Task>, bool)>, Condvar)>;
+// Bound how many dispatches may overtake a live waiting request.
+const MAX_OVERTAKES: u8 = ASSET_LOAD_CAPACITY as u8;
+
+struct WaitingTask {
+    task: Task,
+    overtakes: u8,
+}
+
+fn dequeue(queue: &mut Vec<WaitingTask>) -> Task {
+    let index = queue
+        .iter()
+        .position(|entry| entry.task.cancelled)
+        .or_else(|| {
+            queue
+                .iter()
+                .position(|entry| entry.overtakes >= MAX_OVERTAKES)
+        })
+        .unwrap_or_else(|| best(queue, |entry| entry.task.priority));
+    let selected = queue.remove(index).task;
+    if !selected.cancelled {
+        for entry in &mut queue[..index] {
+            entry.overtakes = entry.overtakes.saturating_add(1);
+        }
+    }
+    selected
+}
+
+type TaskQueue = Arc<(Mutex<(Vec<WaitingTask>, bool)>, Condvar)>;
 pub(crate) struct Loader {
     queue: TaskQueue,
     threads: Vec<thread::JoinHandle<()>>,
@@ -115,7 +143,10 @@ impl Loader {
         completion: mpsc::SyncSender<Envelope>,
         source: Arc<dyn PageSource>,
     ) -> std::io::Result<Self> {
-        let queue = Arc::new((Mutex::new((Vec::<Task>::new(), false)), Condvar::new()));
+        let queue = Arc::new((
+            Mutex::new((Vec::<WaitingTask>::new(), false)),
+            Condvar::new(),
+        ));
         let mut threads = Vec::new();
         for index in 0..ASSET_LOAD_THREADS {
             let rx = queue.clone();
@@ -134,8 +165,7 @@ impl Loader {
                             if state.0.is_empty() {
                                 break;
                             }
-                            let index = best(&state.0, |t| t.priority);
-                            state.0.remove(index)
+                            dequeue(&mut state.0)
                         };
                         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if task.cancelled {
@@ -184,7 +214,7 @@ impl Loader {
     pub fn reprioritize(&self, mut update: impl FnMut(&mut Task)) {
         let mut state = self.queue.0.lock().unwrap();
         for task in &mut state.0 {
-            update(task);
+            update(&mut task.task);
         }
     }
     pub fn submit(&self, task: Task) -> Result<(), ()> {
@@ -192,7 +222,7 @@ impl Loader {
         if state.1 || state.0.len() >= ASSET_LOAD_CAPACITY as usize {
             return Err(());
         }
-        state.0.push(task);
+        state.0.push(WaitingTask { task, overtakes: 0 });
         self.queue.1.notify_one();
         Ok(())
     }
@@ -228,5 +258,38 @@ mod queue_tests {
         items[0].1 = 10.;
         assert_eq!(items.remove(super::best(&items, |v| v.1)).0, 1);
         assert_eq!(items.remove(super::best(&items, |v| v.1)).0, 2);
+    }
+    #[test]
+    fn sustained_root_arrivals_cannot_starve_a_waiting_detail() {
+        use super::*;
+        let mut handles = threex_renderer::resource_handles::ResourcePool::<()>::new(2);
+        let detail = handles.reserve().unwrap();
+        let root = handles.reserve().unwrap();
+        let entry = |ticket, level, priority, cancelled| WaitingTask {
+            overtakes: 0,
+            task: Task {
+                priority,
+                cancelled,
+                ticket,
+                level,
+                path: PathBuf::new(),
+                reference: AssetRef::new(
+                    threex_core::AssetId::from_bytes([1; 16]).unwrap(),
+                    1,
+                    [0; 32],
+                )
+                .unwrap(),
+                manifest: None,
+            },
+        };
+        let mut queue = vec![entry(detail, 1, 1., false)];
+        for _ in 0..MAX_OVERTAKES {
+            queue.push(entry(root, 0, f64::INFINITY, false));
+            assert_eq!(dequeue(&mut queue).ticket, root);
+        }
+        queue.push(entry(root, 0, f64::INFINITY, true));
+        assert!(dequeue(&mut queue).cancelled);
+        queue.push(entry(root, 0, f64::INFINITY, false));
+        assert_eq!(dequeue(&mut queue).ticket, detail);
     }
 }

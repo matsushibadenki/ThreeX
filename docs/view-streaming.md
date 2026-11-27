@@ -35,6 +35,7 @@ WorkerAction::StreamAssets {
     budget: threex_renderer::streaming::RequestBudget {
         requests: 32,
         visits: 256,
+        bytes: 32 * 1024 * 1024,
     },
 }
 ```
@@ -221,6 +222,52 @@ payload I/Oなしでstale完了へ返す。実行中I/Oやguardは差し替え�
 Queue selection tests cover cross-asset priority changes and FIFO ties. Existing gated
 batch tests cover retained overlap, cancellation, charged leases and stale rejection.
 The complete Rust suite retains request/draw limits, parent/proxy coverage, LOD/cache,
-Instance/gather reuse and durable recovery tests. Priority is not a starvation-free
-I/O fairness guarantee; sustained root arrivals can delay detail. Aging, deeper
-lookahead and independent byte/time budgets remain later work.
+Instance/gather reuse and durable recovery tests. Deeper lookahead and independent byte/time budgets remain later work.
+
+🟢 [Done] Queue aging bounds overtakes by newer live requests to eight.
+After eight overtakes, the oldest eligible request takes precedence over page
+priority. Cancelled tasks are drained first without payload I/O. Queue updates
+preserve each request's age. The bound counts dispatches while a request is
+waiting and depends on a loader lane becoming available.
+
+日本語：待機中の有効要求を後着要求が追い越せる回数を8回までに制限する。
+取消済み要求はpayloadを読まず先に処理し、leaseを開放する。
+
+简体中文：等待中的有效请求最多被后到请求超越八次。取消的任务优先清理并释放租约。
+
+### Streaming byte budget
+
+🟢 [Done] `RequestBudget::bytes` defaults to 32 MiB per streaming batch.
+Each root reserves the maximum page plus manifest size. Detail planning reserves
+the sum of authenticated child payload lengths before admitting a complete sibling
+group. Compatible overlapping batches share the remaining bytes. Skipped or
+failed reads retain their reservations. `streaming_reserved_bytes` reports cumulative
+reservations. Legacy explicit loads retain their existing per-lease limits.
+
+日本語：view batch単位で既定32 MiBを予約する。rootには最大ページ・manifestサイズ、
+詳細には子ページ一式のサイズを計上する。容量不足なら親の表示を維持する。
+简体中文：每个视图批次默认预留32 MiB。根页面按最大页面和清单大小预留，
+细节按整组子页面大小预留。预算不足时保留父节点覆盖。
+
+### Shared native asset memory budget
+
+🟢 [Done] A native surface registry defaults to a shared 128 MiB budget.
+The Document worker reserves worst-case encoded manifest and payload bytes for
+all loader leases plus the root metadata cache. The remainder is available to
+asset page pools across the registry. The upload path checks the aggregate
+under the registry lock. Capacity rejection follows the existing root/proxy
+fallback. Detaching a surface returns its page capacity. Lowering the limit
+below reservations returns Capacity and preserves the current limit.
+
+Rust hosts can set the limit with `set_asset_memory_budget` and inspect the
+CPU reservation and GPU page bytes using `asset_memory_status`. This budget
+accounts for logical asset page bytes and encoded metadata reservations.
+Allocator overhead, decoded manifest structures, proxies, other renderer
+buffers and GPU memory pending driver retirement require separate accounting.
+Custom native backends report their logical page pool via `asset_page_bytes`.
+
+日本語：既定128 MiBをsurface間で共有する。CPUローダーの最大予約を先に確保し、
+残量をGPU asset pageに割り当てる。制限時は既存fallbackを使い、surfaceを閉じると枠が戻る。
+
+简体中文：原生surface共享默认128 MiB。先预留CPU加载器容量，余额分配给GPU资源页面。
+达到上限时采用现有回退路径，关闭surface后可复用页面容量。

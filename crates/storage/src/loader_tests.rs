@@ -138,6 +138,9 @@ struct Backend {
     cuts: Option<CutLog>,
 }
 impl SurfaceBackend for Backend {
+    fn asset_page_bytes(&self) -> u64 {
+        self.pool.status().reserved_bytes
+    }
     fn asset_resident(&self, reference: AssetRef, page: u32) -> bool {
         self.pool.is_resident(reference, page)
     }
@@ -786,6 +789,7 @@ fn view_streaming_shares_request_budget_across_roots_and_keeps_parent_coverage()
             budget: RequestBudget {
                 requests: 4,
                 visits: 64,
+                bytes: 32 * 1024 * 1024,
             },
         },
     );
@@ -815,6 +819,7 @@ fn view_streaming_shares_request_budget_across_roots_and_keeps_parent_coverage()
             budget: RequestBudget {
                 requests: 3,
                 visits: 64,
+                bytes: 32 * 1024 * 1024,
             },
         },
     );
@@ -837,6 +842,7 @@ fn view_streaming_shares_request_budget_across_roots_and_keeps_parent_coverage()
             budget: RequestBudget {
                 requests: 0,
                 visits: 0,
+                bytes: 32 * 1024 * 1024,
             },
         },
     ) else {
@@ -878,6 +884,7 @@ fn new_view_discards_inflight_streaming_without_freeing_lease_early() {
             budget: RequestBudget {
                 requests: 7,
                 visits: 64,
+                bytes: 32 * 1024 * 1024,
             },
         },
     );
@@ -893,6 +900,7 @@ fn new_view_discards_inflight_streaming_without_freeing_lease_early() {
             budget: RequestBudget {
                 requests: 7,
                 visits: 64,
+                bytes: 32 * 1024 * 1024,
             },
         },
     ) else {
@@ -910,6 +918,7 @@ fn new_view_discards_inflight_streaming_without_freeing_lease_early() {
             budget: RequestBudget {
                 requests: 7,
                 visits: 64,
+                bytes: 32 * 1024 * 1024,
             },
         },
     ) else {
@@ -928,6 +937,7 @@ fn new_view_discards_inflight_streaming_without_freeing_lease_early() {
             budget: RequestBudget {
                 requests: 0,
                 visits: 0,
+                bytes: 32 * 1024 * 1024,
             },
         },
     );
@@ -942,5 +952,48 @@ fn new_view_discards_inflight_streaming_without_freeing_lease_early() {
     assert_eq!(stats.stale, 2);
     assert_eq!(stats.completed, 0);
     assert!(log.lock().unwrap().is_empty());
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn combined_asset_budget_preserves_proxy_and_reuses_detached_capacity() {
+    let t = Temp::new();
+    let (reference, bytes) = fixture();
+    let path = t.0.join("asset");
+    fs::write(&path, bytes).unwrap();
+    let surfaces = NativeSurfaces::default();
+    let first = surfaces
+        .attach(1, backend(96, Arc::default()), 64, 64)
+        .unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let second = surfaces
+        .attach(2, backend(96, log.clone()), 64, 64)
+        .unwrap();
+    let worker = JournalWorker::start_native(
+        DocumentStore::new(t.0.join("doc")),
+        WorkerConfig::default(),
+        surfaces.clone(),
+        Arc::new(DiskSource),
+    )
+    .unwrap();
+    let client = worker.client();
+    let mut next = 0;
+    bind(&client, &mut next, reference, 1);
+    let cpu = surfaces.asset_memory_status().unwrap().cpu_reserved_bytes;
+    surfaces.set_asset_memory_budget(cpu + 48).unwrap();
+    load(&client, &mut next, first, 1, path.clone(), false);
+    assert_eq!(idle(&client, &mut next).completed, 1);
+    load(&client, &mut next, second, 1, path.clone(), false);
+    assert_eq!(idle(&client, &mut next).failed, 1);
+    assert_eq!(log.lock().unwrap().last(), Some(&Lod::BoundsProxy));
+    assert_eq!(surfaces.asset_memory_status().unwrap().gpu_page_bytes, 48);
+    assert_eq!(
+        surfaces.set_asset_memory_budget(cpu + 47),
+        Err(SurfaceFailure::Capacity)
+    );
+    surfaces.detach(first).unwrap();
+    load(&client, &mut next, second, 1, path, false);
+    assert_eq!(idle(&client, &mut next).completed, 2);
+    assert_eq!(log.lock().unwrap().last(), Some(&Lod::Root));
     worker.shutdown().unwrap();
 }

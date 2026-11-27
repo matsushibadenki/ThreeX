@@ -237,6 +237,7 @@ mod tests {
             let mut requests = crate::streaming::RequestBudget {
                 requests: 2,
                 visits: 3,
+                bytes: 32 * 1024 * 1024,
             };
             let planned = crate::streaming::plan(
                 &m,

@@ -186,7 +186,10 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 🟢 [Done] G04-A2：有界root metadata cacheと同一実行中batchの合流（[仕様・検証](view-streaming.md)）。
 🟢 [Done] G04-A3：互換部分重複batchのjob／残りbudget共有とasset横断root優先dispatch（[仕様](view-streaming.md)）。
 🟢 [Done] G04-A4：asset横断の有界詳細page優先queue、待機中旧要求の取消・降格（[仕様・検証](view-streaming.md)）。
-🟠 [Next] queue aging／I/O公平性とbyte budget。
+🟢 [Done] 待機pageのaging。後着の有効要求による追い越しを最大8回に制限し、取消済み要求を先に処理してleaseを返す。
+🟢 [Done] view streaming batchのI/O byte budget。rootは最大読込量、詳細pageは子グループの実サイズを予約（[仕様](view-streaming.md)）。
+🟢 [Done] native surface間でCPU loader予約とGPU asset pageを合わせた共有予算（[仕様](view-streaming.md)）。
+🟠 [Next] proxy・展開済みmetadata・GPU退役領域を含む実使用量の計測と予算拡張。
 
 - page状態を未要求／待機／読込中／CPU常駐／GPU常駐／退避待ち／失敗などで明示し、重複要求をまとめる。
 - root／画面上の誤差改善が大きいpageを優先し、camera移動予測による先読みは余剰budget内に限定する。

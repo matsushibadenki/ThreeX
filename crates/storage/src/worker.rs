@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use threex_core::{DocumentError, Object};
+const ROOT_METADATA_CAPACITY: usize = 8;
 const MAX_COMMAND: usize = 256 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerConfig {
@@ -377,6 +378,13 @@ impl JournalWorker {
         {
             return Err(WorkerStartError::InvalidConfig);
         }
+        let manifest_bytes = threex_core::hierarchy_asset::MAX_MANIFEST_BYTES as u64;
+        let cpu_bytes = u64::from(ASSET_LOAD_CAPACITY)
+            * (threex_core::asset_pages::MAX_PAGE_BYTES + manifest_bytes)
+            + ROOT_METADATA_CAPACITY as u64 * manifest_bytes;
+        surfaces
+            .reserve_asset_loader_memory(cpu_bytes)
+            .map_err(|_| WorkerStartError::InvalidConfig)?;
         let (sender, receiver) = mpsc::sync_channel(config.queue_capacity);
         let (ready, startup) = mpsc::channel();
         let closed = Arc::new(AtomicBool::new(false));
@@ -707,7 +715,10 @@ impl Service {
             {
                 continue;
             }
-            if !seen.insert(*entity) || shared.lock().unwrap().requests == 0 {
+            let root_bytes = threex_core::asset_pages::MAX_PAGE_BYTES
+                + threex_core::hierarchy_asset::MAX_MANIFEST_BYTES as u64;
+            let remaining = *shared.lock().unwrap();
+            if !seen.insert(*entity) || remaining.requests == 0 || remaining.bytes < root_bytes {
                 continue;
             }
             // Do not coalesce with a legacy job: this view has its own shared request accounting.
@@ -725,7 +736,10 @@ impl Service {
                 && let Some(job) = self.loads.get_mut(&ticket)
             {
                 job.streaming = Some((view, shared.clone()));
-                shared.lock().unwrap().requests -= 1;
+                let mut remaining = shared.lock().unwrap();
+                remaining.requests -= 1;
+                remaining.bytes -= root_bytes;
+                self.load_stats.streaming_reserved_bytes += root_bytes;
                 accepted += 1;
                 self.load_stats.streaming_reserved_requests += 1;
             }
@@ -751,7 +765,9 @@ impl Service {
             self.load_stats.stale += 1;
         } else if let Some(manifest) = completion.loaded.manifest {
             let cache_key = (job.path.clone(), manifest.reference());
-            if !self.root_metadata.contains_key(&cache_key) && self.root_metadata.len() == 8 {
+            if !self.root_metadata.contains_key(&cache_key)
+                && self.root_metadata.len() == ROOT_METADATA_CAPACITY
+            {
                 self.root_metadata.pop_first();
             }
             self.root_metadata
@@ -759,12 +775,15 @@ impl Service {
             if job.level == 0 && job.detail {
                 if let Some((view, budget)) = &job.streaming {
                     if let Some(model) = document.scene().world_transform(job.guard.entity()) {
+                        let mut remaining = budget.lock().unwrap();
+                        let before = remaining.bytes;
                         let plan = threex_renderer::streaming::plan(
                             &manifest,
                             &model,
                             *view,
-                            &mut budget.lock().unwrap(),
+                            &mut remaining,
                         );
+                        self.load_stats.streaming_reserved_bytes += before - remaining.bytes;
                         self.load_stats.streaming_reserved_requests += plan.pages.len() as u64;
                         self.load_stats.streaming_visits += plan.visited as u64;
                         job.remaining = plan.pages.into();
