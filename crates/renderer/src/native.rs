@@ -489,6 +489,14 @@ pub struct WgpuSurface {
     fault: Arc<AtomicU8>,
 }
 impl WgpuSurface {
+    pub fn set_gpu_timing(&mut self, enabled: bool) -> bool {
+        self.renderer.set_gpu_timing(enabled)
+    }
+
+    pub fn take_gpu_timing(&mut self) -> Option<crate::GpuFrameTiming> {
+        self.renderer.take_gpu_timing()
+    }
+
     pub fn set_hiz_occlusion(&mut self, enabled: bool) -> bool {
         self.renderer.set_hiz_occlusion(enabled)
     }
@@ -531,7 +539,8 @@ impl WgpuSurface {
         }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                required_features: adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE,
+                required_features: adapter.features()
+                    & (wgpu::Features::INDIRECT_FIRST_INSTANCE | crate::GPU_TIMING_FEATURES),
                 ..Default::default()
             })
             .await

@@ -219,7 +219,8 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 🟢 [Done] 多段cluster LODのGPU走査。CPU版とMetalで768ケースのcutを照合。
 🟢 [Done] 静止viewでプリミティブを対象にHi-Z occlusionを実装。カメラと遮蔽物の変更直後をMetalのピクセル読み戻しで検証。
 🟢 [Done] アセットを含むviewでのHi-Zと10万instanceのMetal性能比較（[測定条件と結果](gpu-culling.md)）。
-🟠 [Next] asset cluster自体の遮蔽判定と動的viewでの性能測定。
+🟢 [Done] resident asset clusterのHi-Z遮蔽判定と動的viewの10万instance比較（[測定条件と結果](gpu-culling.md)）。
+🟢 [Done] 動的viewでHi-Z構築と深度保存を延期し、Metalで10万instanceの実装前後を比較（[測定結果](gpu-culling.md)）。
 
 - computeでInstance／clusterのfrustum cullingとLOD選択を行い、可視リスト・描画引数をGPU内で生成する。
 - storage binding／dispatch上限に合わせて分割し、固定容量queue・可視リストのoverflow時は粗いLODへ退く。
@@ -232,7 +233,7 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 🟢 [Done] プリミティブのGPU引数readbackのCPU照合とMetal indirect描画。
 🟢 [Done] MetalでHi-Zの描画引数と可視ピクセルを検証。
 🟢 [Done] 10万instanceのCPU送信からGPU完了までの比較。
-⭕️ [Pending] GPU timestampによる段階別計測。
+🟢 [Done] GPU timestampによる段階別計測と、固定・動的視点の10万instance比較（[測定結果](gpu-culling.md)）。
 10万cube比較では全描画／CPU culling／GPU culling／LOD＋streamingの差を、同じ入力で測る。
 反復cubeの結果だけで固有geometry数千億ポリゴンへの対応を主張しない。
 
@@ -241,7 +242,9 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 🔴 [Later] 基本streamingの正しさを維持した追加最適化。
 
 - 同じassetはgeometryを共有し、Instanceは配置・必要な状態だけ保持する。materialも参照共有する。
-- 頂点の局所量子化、local index、mesh圧縮、texture mip streamingを段階導入する。
+- 🟢 [Done] THREEXA3の可逆geometry page圧縮と上限付き展開。旧形式・破損fallbackを検証（[仕様と測定結果](hierarchy-asset-format.md)）。
+- 🟠 [Next] 頂点の局所量子化とlocal indexで、圧縮率と展開後の容量を比較する。
+- 🔴 [Later] texture mip streaming。
 - 圧縮率だけでなく展開時間・一時メモリ・誤差・random access効率を比較して方式を選ぶ。
 - 計測frame時間に応じてscreen-space error・描画解像度・先読み量・frame当たりupload量を調整する。
 - 品質変更には上下限とhysteresisを設け、負荷変動でLOD／解像度が往復し続けないようにする。

@@ -72,17 +72,19 @@ cargo test -p threex-renderer hardware_cluster_cut_matches_cpu -- --ignored
 ### Hi-Z occlusion
 
 Enable both `set_gpu_culling(true)` and `set_hiz_occlusion(true)` on the
-renderer or native surface. The first frame of a given scene stamp, camera
-bit pattern and viewport renders normally and seeds a maximum-depth pyramid.
-A later frame can reuse it only with the same inputs. Custom mesh budget
+renderer or native surface. The first frame of a new scene stamp, camera
+bit pattern, viewport or asset draw list records the inputs. The second
+consecutive matching frame builds a maximum-depth pyramid. The third
+matching frame can reuse it. Frames that do not build discard the depth
+attachment at the end of the render pass. Custom mesh budget
 changes invalidate it as well. With assets present, the renderer compares
 the ordered asset draw list after LOD selection and shared draw admission.
 The key contains each asset reference, instance range and selected page
 handle or proxy marker. A page arrival or eviction that changes the cut
-forces a fresh seed frame. Asset layout and page pool replacement also
-invalidate the pyramid. Hi-Z tests primitive instances against depth that
-includes asset occluders. Asset draw admission continues to use the existing
-LOD and coverage rules. A frame with more than 4096 asset draw keys uses the
+resets the build eligibility. Asset layout and page pool replacement also
+invalidate the pyramid. Hi-Z tests primitive instances and admitted resident asset draws against
+depth that includes asset occluders. Asset draw admission continues to use
+the existing LOD and coverage rules. A frame with more than 4096 asset draw keys uses the
 existing frustum or direct path. The padded base is limited to 8 Mi texels.
 Unsupported configurations retain the existing frustum or direct draw path.
 
@@ -93,7 +95,7 @@ use far depth. The pyramid is generated and consumed on GPU.
 
 日本語：scene・カメラ・viewport・アセットの最終描画リストが一致するときに深度を再利用する。
 全対象領域が手前の深度で覆われる場合にのみ省略する。
-简体中文：仅在场景、相机、视口及资源绘制列表一致时复用深度。只剔除完全被遮挡的基础几何实例。
+简体中文：仅在场景、相机、视口及资源绘制列表一致时复用深度。只剔除完全被遮挡的基础几何实例或常驻资源绘制。
 
 On Apple M4 Metal, a readback confirms zero indirect instances for an occluded
 box. Pixel readbacks confirm that an abrupt camera change and moving the
@@ -123,6 +125,107 @@ view with substantial occlusion.
 | GPU frustum | 10.281 | 8.484–10.825 |
 | GPU frustum + Hi-Z | 3.574 | 2.165–4.180 |
 
+These are the historical fixed-view results. The dynamic-view command is below.
+
+### Asset-cluster occlusion and moving-view comparison
+
+🟢 [Done] The asset Hi-Z pass consumes the CPU reference cut after draw-budget
+admission, preserving its order. It emits indexed indirect counts from
+conservative world bounds. A range of multiple instances uses their union,
+and only a fully occluded range is skipped. Proxies and uncertain bounds keep
+their draw counts. The original draw path remains available if the pyramid
+key changes or if binding, dispatch or the 16,384 transformed bounds limit
+prevents the asset pass. The GPU LOD path remains active on seed and fallback
+frames. The asset occlusion pass uses the CPU reference selection when active.
+
+Metal readback verifies a zero indirect instance count for a resident cluster
+behind a primitive. Pixel tests verify that camera movement exposes it in the
+first changed frame and that detail eviction and arrival update the exposure.
+The existing mixed-scene tests also check proxy fallback and resident page
+transitions.
+
+日本語：常駐アセットの選択済みcutを遮蔽判定する。カメラや選択ページの変化時は旧深度を無効にする。
+简体中文：对选中的常驻资源集群进行遮挡判定。相机或选中页面改变时使旧深度失效。
+
+Apple M4 Metal, release, the same 100,000 boxes and asset occluder at 512 × 512.
+A deterministic camera shear and translation change each frame. After four
+warmups, 15 samples per mode measure CPU encoding through GPU completion.
+
+| Mode | Median (ms) | Min–max (ms) |
+| --- | ---: | ---: |
+| Direct draw | 8.911 | 6.353–13.983 |
+| GPU frustum | 13.067 | 8.013–18.318 |
+| GPU frustum + Hi-Z | 10.668 | 6.788–13.210 |
+
+These historical measurements used eager construction. The camera changed
+on every measured frame, so the eager path rebuilt the pyramid each time. The ranges overlap and direct draw has the lowest median in this run.
+
 ```sh
-cargo test --release -p threex-renderer hardware_hiz_100k_comparison -- --ignored --nocapture
+cargo test --release -p threex-renderer hardware_hiz_100k_dynamic_comparison -- --ignored --nocapture
+```
+
+### Deferred depth construction
+
+🟢 [Done] Continuous camera or page changes skip pyramid construction and
+depth stores. The first changed frame uses the existing draw path. Metal
+readback tests verify the first frame has no usable pyramid, the second
+stable frame seeds it, and page arrival, eviction and camera movement
+keep newly exposed pixels visible.
+
+日本語：入力が2フレーム連続で一致した時点で深度ピラミッドを構築する。
+简体中文：连续两帧输入一致时才构建深度金字塔。
+
+The 100k moving-view benchmark compares the previous eager policy with
+the deferred policy in the same binary. Both policies use identical
+camera matrices, warmup and 15 measured frames per run. The benchmark
+asserts construction on all measured eager frames and zero deferred
+builds. Apple M4 Metal results include CPU encoding and GPU completion.
+
+| Run | Eager median (ms) | Deferred median (ms) |
+| --- | ---: | ---: |
+| 1 | 12.807 | 13.488 |
+| 2 | 11.126 | 9.961 |
+| 3 | 11.805 | 11.479 |
+| 4 | 15.482 | 10.473 |
+| Median across runs | 12.306 | 10.976 |
+
+Three runs improved and one regressed. The measurements show frame-time
+variability despite elimination of the pyramid work in every moving frame.
+
+### GPU timestamp measurements
+
+🟢 [Done] Enable profiling with `set_gpu_timing(true)` and poll
+`take_gpu_timing()` from Rust. Devices need `GPU_TIMING_FEATURES`.
+Native surfaces request the feature when available. The sampler records
+pass start and end timestamps and sums elapsed intervals by stage.
+Culling includes primitive, cluster LOD and asset Hi-Z compute passes.
+Draw time covers the opaque render pass. Hi-Z construction sums seed and
+mip reduction passes. Instance uploads, gather and readback are outside
+these measurements.
+
+One sample can be pending at a time. After the frame completion callback,
+polling submits the query resolve and begins asynchronous readback. Frames
+can continue without waiting. Frames with more than 256 measured passes or
+invalid timestamps produce no sample.
+
+日本語：GPUパスの開始と終了を記録し、カリング・描画・深度構築別に合算する。
+简体中文：记录GPU通道的起止时间，分别汇总剔除、绘制和深度金字塔构建时间。
+
+Apple M4 Metal, release, 512 × 512, 100,000 boxes and one asset occluder.
+Values are per-stage medians over 15 frames after four warmups, in ms.
+The fixed deferred run seeded on its second warmup frame (0.246 ms).
+Stage sums are pass durations. GPU passes can overlap or have gaps.
+
+| View and mode | Culling | Drawing | Hi-Z build |
+| --- | ---: | ---: | ---: |
+| Fixed, direct | 0 | 6.530 | 0 |
+| Fixed, frustum | 0.405 | 8.090 | 0 |
+| Fixed, frustum + Hi-Z | 0.866 | 0.204 | 0 |
+| Dynamic, direct | 0 | 9.476 | 0 |
+| Dynamic, frustum | 0.274 | 11.763 | 0 |
+| Dynamic, eager Hi-Z baseline | 0.423 | 12.676 | 0.275 |
+| Dynamic, deferred Hi-Z | 0.368 | 11.351 | 0 |
+
+```sh
+cargo test --release -p threex-renderer hardware_timestamp_100k_fixed_and_dynamic -- --ignored --nocapture
 ```

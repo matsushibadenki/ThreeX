@@ -3537,6 +3537,7 @@ name = "threex-core"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "flate2",
  "sha2",
 ]
 

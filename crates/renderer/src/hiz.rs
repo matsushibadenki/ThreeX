@@ -14,6 +14,9 @@ pub(crate) struct HiZ {
     dimensions: [u32; 2],
     key: Option<(threex_core::SceneStamp, [u32; 16], [u32; 2])>,
     assets: Vec<AssetDepthKey>,
+    ready: bool,
+    #[cfg(test)]
+    eager_build: bool,
 }
 
 impl HiZ {
@@ -48,11 +51,15 @@ impl HiZ {
             dimensions: [0; 2],
             key: None,
             assets: Vec::new(),
+            ready: false,
+            #[cfg(test)]
+            eager_build: false,
         })
     }
 
     pub fn invalidate(&mut self) {
         self.key = None;
+        self.ready = false;
         self.assets.clear();
     }
 
@@ -71,9 +78,18 @@ impl HiZ {
         })
     }
 
+    pub fn should_build(&self, unchanged: bool) -> bool {
+        #[cfg(test)]
+        if self.eager_build {
+            return true;
+        }
+        unchanged
+    }
+
     pub fn view(&self) -> Option<wgpu::TextureView> {
         self.texture
             .as_ref()
+            .filter(|_| self.ready)
             .map(|texture| texture.create_view(&Default::default()))
     }
 
@@ -83,6 +99,7 @@ impl HiZ {
         encoder: &mut wgpu::CommandEncoder,
         depth: &wgpu::TextureView,
         size: [u32; 2],
+        timing: Option<&crate::gpu_timing::GpuTiming>,
     ) -> bool {
         let [Some(width), Some(height)] = size.map(u32::checked_next_power_of_two) else {
             return false;
@@ -141,7 +158,10 @@ impl HiZ {
                     },
                 ],
             });
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: timing.and_then(|t| t.compute(2)),
+            });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(
@@ -159,8 +179,10 @@ impl HiZ {
         vp: &[f32; 16],
         size: [u32; 2],
         assets: Vec<AssetDepthKey>,
+        ready: bool,
     ) {
         self.assets = assets;
+        self.ready = ready;
         self.key = Some((stamp, vp.map(f32::to_bits), size));
     }
 }
@@ -385,6 +407,9 @@ mod tests {
         let mut scene = scene();
         let vp: [f32; 16] = bytemuck::cast(identity());
         renderer.render(&scene, &target_view, 64, 64, &vp);
+        assert!(renderer.hiz.as_ref().unwrap().view().is_none());
+        renderer.render(&scene, &target_view, 64, 64, &vp);
+        assert!(renderer.hiz.as_ref().unwrap().view().is_some());
         renderer.render(&scene, &target_view, 64, 64, &vp);
         assert_eq!(center(&renderer), [255, 0, 0, 255]);
         let pyramid = renderer.hiz.as_ref().unwrap().view().unwrap();
@@ -399,7 +424,10 @@ mod tests {
                 &renderer.camera,
                 &renderer.banks[0],
                 &[[0, 1, 36, 0]],
-                Some((&pyramid, [64, 64])),
+                crate::frustum::Options {
+                    hiz: Some((&pyramid, [64, 64])),
+                    ..Default::default()
+                },
             )
             .unwrap();
         let output = renderer.device.create_buffer(&wgpu::BufferDescriptor {
@@ -420,6 +448,7 @@ mod tests {
         moved[12] = -2.25;
         renderer.render(&scene, &target_view, 64, 64, &moved);
         assert_eq!(center(&renderer), [0, 255, 0, 255]);
+        assert!(renderer.hiz.as_ref().unwrap().view().is_none());
         renderer.render(&scene, &target_view, 64, 64, &vp);
         scene
             .apply(&update(1, 4, [3., 0., 0.25], [1.9, 1.9, 1.], [1., 0., 0.]))
@@ -452,11 +481,13 @@ mod tests {
         assert_eq!(render(&mut renderer, &document, &vp), red);
         upload(&mut renderer, &document, &manifest, 0, payload[0].clone());
         assert_eq!(render(&mut renderer, &document, &vp), green);
+        assert!(renderer.hiz.as_ref().unwrap().view().is_none());
         upload(&mut renderer, &document, &manifest, 1, payload[1].clone());
         assert_eq!(render(&mut renderer, &document, &vp), red);
         assert_eq!(render(&mut renderer, &document, &vp), red);
         renderer.evict_asset_detail(manifest.reference());
         assert_eq!(render(&mut renderer, &document, &vp), green);
+        assert!(renderer.hiz.as_ref().unwrap().view().is_none());
         upload(&mut renderer, &document, &manifest, 1, payload[1].clone());
         assert_eq!(render(&mut renderer, &document, &vp), red);
         document
@@ -505,15 +536,32 @@ mod tests {
     #[test]
     #[ignore = "hardware timing"]
     fn hardware_hiz_100k_dynamic_comparison() {
+        compare_100k(true, false);
+    }
+
+    #[test]
+    #[ignore = "hardware timestamp timing"]
+    fn hardware_timestamp_100k_fixed_and_dynamic() {
+        compare_100k(false, true);
+        compare_100k(true, true);
+    }
+
+    fn compare_100k(dynamic: bool, profile: bool) {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::INDIRECT_FIRST_INSTANCE,
+            required_features: wgpu::Features::INDIRECT_FIRST_INSTANCE
+                | if profile {
+                    crate::GPU_TIMING_FEATURES
+                } else {
+                    wgpu::Features::empty()
+                },
             ..Default::default()
         }))
         .unwrap();
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(renderer.set_gpu_timing(profile), profile);
         let (document, manifest, payload) = asset_scene(100_000);
         for (page, bytes) in payload.into_iter().enumerate() {
             upload(&mut renderer, &document, &manifest, page as u32, bytes);
@@ -536,36 +584,85 @@ mod tests {
             })
             .create_view(&Default::default());
         let vp: [f32; 16] = bytemuck::cast(identity());
-        for (label, gpu, hiz) in [
-            ("direct", false, false),
-            ("frustum", true, false),
-            ("frustum+hiz", true, true),
+        for (label, gpu, hiz, eager) in [
+            ("direct", false, false, false),
+            ("frustum", true, false, false),
+            ("frustum+hiz eager baseline", true, true, true),
+            ("frustum+hiz deferred", true, true, false),
         ] {
+            if !dynamic && eager {
+                continue;
+            }
             assert_eq!(renderer.set_gpu_culling(gpu), gpu);
             assert_eq!(renderer.set_hiz_occlusion(hiz), hiz);
+            renderer.hiz.as_mut().unwrap().eager_build = eager;
             let frame = |renderer: &mut Renderer, frame_index: usize| {
                 let mut camera = vp;
-                camera[8] = (frame_index as f32 * 0.4).sin() * 0.75;
-                camera[12] = (frame_index as f32 * 0.4).cos() * 0.2;
+                if dynamic {
+                    camera[8] = (frame_index as f32 * 0.4).sin() * 0.75;
+                    camera[12] = (frame_index as f32 * 0.4).cos() * 0.2;
+                }
                 renderer.render(document.scene(), &target, 512, 512, &camera);
                 renderer
                     .device
                     .poll(wgpu::PollType::wait_indefinitely())
                     .unwrap();
+                if !profile {
+                    return None;
+                }
+                if let Some(timing) = renderer.take_gpu_timing() {
+                    return Some(timing);
+                }
+                renderer
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                renderer.take_gpu_timing()
             };
             for i in 0..4 {
-                frame(&mut renderer, i);
+                let timing = frame(&mut renderer, i);
+                if profile && hiz && !dynamic {
+                    let timing = timing.unwrap();
+                    if i == 1 {
+                        assert!(timing.hiz_build_ns > 0.);
+                        println!(
+                            "fixed {label} seed: Hi-Z {:.3} ms",
+                            timing.hiz_build_ns / 1_000_000.
+                        );
+                    } else {
+                        assert_eq!(timing.hiz_build_ns, 0.);
+                    }
+                }
             }
             if hiz {
                 let key = renderer.hiz.as_ref().unwrap();
                 assert!(key.key.is_some());
                 assert_eq!(key.assets.len(), 1);
+                assert_eq!(key.ready, eager || !dynamic);
             }
             let mut samples = Vec::new();
+            let mut stages: [Vec<f64>; 3] = Default::default();
             for i in 4..19 {
                 let start = std::time::Instant::now();
-                frame(&mut renderer, i);
+                let timing = frame(&mut renderer, i);
+                if profile {
+                    let timing = timing.unwrap();
+                    assert!(timing.drawing_ns > 0.);
+                    assert_eq!(timing.culling_ns > 0., gpu);
+                    assert_eq!(timing.hiz_build_ns > 0., eager);
+                    for (samples, ns) in stages.iter_mut().zip([
+                        timing.culling_ns,
+                        timing.drawing_ns,
+                        timing.hiz_build_ns,
+                    ]) {
+                        samples.push(ns / 1_000_000.);
+                    }
+                }
                 samples.push(start.elapsed().as_secs_f64() * 1_000.);
+                assert_eq!(
+                    renderer.hiz.as_ref().unwrap().ready,
+                    eager || (hiz && !dynamic)
+                );
             }
             samples.sort_by(f64::total_cmp);
             println!(
@@ -576,6 +673,17 @@ mod tests {
                 samples[0],
                 samples[14]
             );
+            if profile {
+                let median = stages.map(|mut values| {
+                    values.sort_by(f64::total_cmp);
+                    values[7]
+                });
+                let view = if dynamic { "dynamic" } else { "fixed" };
+                println!(
+                    "{view} {label}: GPU culling {:.3} ms, drawing {:.3} ms, Hi-Z build {:.3} ms",
+                    median[0], median[1], median[2]
+                );
+            }
         }
         assert!(pollster::block_on(renderer.device.pop_error_scope()).is_none());
     }

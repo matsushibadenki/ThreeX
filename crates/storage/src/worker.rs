@@ -381,7 +381,7 @@ impl JournalWorker {
         let manifest_bytes = threex_core::hierarchy_asset::MAX_MANIFEST_BYTES as u64;
         let decoded_bytes = threex_core::asset_pages::MAX_DECODED_MANIFEST_BYTES;
         let cpu_bytes = u64::from(ASSET_LOAD_CAPACITY)
-            * (threex_core::asset_pages::MAX_PAGE_BYTES + manifest_bytes + decoded_bytes)
+            * (2 * threex_core::asset_pages::MAX_PAGE_BYTES + manifest_bytes + decoded_bytes)
             + ROOT_METADATA_CAPACITY as u64 * decoded_bytes;
         surfaces
             .reserve_asset_loader_memory(cpu_bytes)

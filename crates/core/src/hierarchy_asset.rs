@@ -2,7 +2,7 @@
 use crate::{
     AssetId, AssetRef,
     asset_pages::{
-        AssetPageError as Error, MAX_PAGE_BYTES, PageDescriptor, page_hash, validate_payload,
+        AssetPageError as Error, MAX_PAGE_BYTES, PageDescriptor, page_hash, validate_geometry,
     },
     cluster_builder::SimplifiedClusters,
     lod_hierarchy::{LodHierarchy, LodNode},
@@ -13,6 +13,7 @@ pub const NODE_BYTES: usize = 88;
 pub const MAX_NODES: usize = 4096;
 pub const MAX_MANIFEST_BYTES: usize = HEADER_BYTES + NODE_BYTES * MAX_NODES;
 const MAGIC: &[u8; 8] = b"THREEXA2";
+const COMPRESSED_MAGIC: &[u8; 8] = b"THREEXA3";
 #[derive(Clone, Debug)]
 pub struct HierarchyManifest {
     reference: AssetRef,
@@ -61,7 +62,7 @@ impl HierarchyManifest {
         if header.len() != HEADER_BYTES {
             return Err(Error::Length);
         }
-        if &header[..8] != MAGIC {
+        if &header[..8] != MAGIC && &header[..8] != COMPRESSED_MAGIC {
             return Err(if header[..7] == MAGIC[..7] {
                 Error::UnsupportedVersion
             } else {
@@ -112,7 +113,13 @@ impl HierarchyManifest {
                 error: f32::from_le_bytes(b[24..28].try_into().unwrap()),
                 hash: b[28..60].try_into().unwrap(),
             };
-            p.size()?;
+            if &header[..8] == COMPRESSED_MAGIC {
+                if p.length == 0 || p.length > p.decoded_size()? as u64 {
+                    return Err(Error::Length);
+                }
+            } else {
+                p.size()?;
+            }
             if p.offset != end {
                 return Err(Error::Length);
             }
@@ -155,10 +162,10 @@ impl HierarchyManifest {
     }
     pub fn decode_page(&self, node: u32, bytes: Vec<u8>) -> Result<HierarchyPage, Error> {
         let descriptor = self.page(node).ok_or(Error::Format)?;
-        validate_payload(
+        let bytes = decode_payload(
             self.hierarchy.nodes()[node as usize].bounds,
             descriptor,
-            &bytes,
+            bytes,
         )?;
         Ok(HierarchyPage {
             reference: self.reference,
@@ -172,6 +179,21 @@ impl HierarchyManifest {
         id: AssetId,
         revision: u64,
         source: &SimplifiedClusters,
+    ) -> Result<(Self, Vec<u8>), Error> {
+        Self::prepare_format(id, revision, source, false)
+    }
+    pub fn prepare_compressed(
+        id: AssetId,
+        revision: u64,
+        source: &SimplifiedClusters,
+    ) -> Result<(Self, Vec<u8>), Error> {
+        Self::prepare_format(id, revision, source, true)
+    }
+    fn prepare_format(
+        id: AssetId,
+        revision: u64,
+        source: &SimplifiedClusters,
+        compress: bool,
     ) -> Result<(Self, Vec<u8>), Error> {
         let nodes = source.hierarchy.nodes();
         if nodes.is_empty() || nodes.len() > MAX_NODES || source.meshes.len() != nodes.len() {
@@ -196,6 +218,11 @@ impl HierarchyManifest {
                 return Err(Error::Geometry);
             }
             let (vertices, bytes) = encode_page(source, i as u32)?;
+            let bytes = if compress {
+                compress_page(bytes)?
+            } else {
+                bytes
+            };
             records.extend(offset.to_le_bytes());
             records.extend((bytes.len() as u64).to_le_bytes());
             records.extend(vertices.to_le_bytes());
@@ -209,7 +236,7 @@ impl HierarchyManifest {
             offset += bytes.len() as u64;
         }
         let mut bytes = Vec::with_capacity(HEADER_BYTES + records.len());
-        bytes.extend(MAGIC);
+        bytes.extend(if compress { COMPRESSED_MAGIC } else { MAGIC });
         bytes.extend(id.bytes());
         bytes.extend(revision.to_le_bytes());
         for x in nodes[0].bounds {
@@ -223,6 +250,52 @@ impl HierarchyManifest {
         Ok((Self::decode(&bytes, reference)?, bytes))
     }
 }
+/// Store a raw page when DEFLATE cannot shrink it. The writer uses the same
+/// deterministic transform during metadata preparation and publication.
+pub fn compress_page(bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
+    use std::io::Write;
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&bytes).map_err(|_| Error::Format)?;
+    let compressed = encoder.finish().map_err(|_| Error::Format)?;
+    Ok(if compressed.len() < bytes.len() {
+        compressed
+    } else {
+        bytes
+    })
+}
+
+pub(crate) fn decode_payload(
+    bounds: [f32; 6],
+    p: PageDescriptor,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
+    let size = p.decoded_size()?;
+    if bytes.len() as u64 != p.length || bytes.len() > size || bytes.is_empty() {
+        return Err(Error::Length);
+    }
+    if page_hash(&bytes) != p.hash {
+        return Err(Error::Checksum);
+    }
+    let bytes = if bytes.len() < size {
+        let mut decoded = vec![0; size];
+        let mut decoder = flate2::Decompress::new(false);
+        let status = decoder
+            .decompress(&bytes, &mut decoded, flate2::FlushDecompress::Finish)
+            .map_err(|_| Error::Format)?;
+        if status != flate2::Status::StreamEnd
+            || decoder.total_in() != p.length
+            || decoder.total_out() != size as u64
+        {
+            return Err(Error::Length);
+        }
+        decoded
+    } else {
+        bytes
+    };
+    validate_geometry(bounds, p, &bytes)?;
+    Ok(bytes)
+}
+
 /// Compact referenced source IDs without welding equal positions or changing winding.
 pub fn encode_page(source: &SimplifiedClusters, node: u32) -> Result<(u32, Vec<u8>), Error> {
     let mesh = source.meshes.get(node as usize).ok_or(Error::Format)?;
@@ -316,6 +389,37 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn compressed_payload_rejects_authenticated_overflow_and_trailing_bytes() {
+        let bounds = [0.; 6];
+        let packed = compress_page(vec![0; 100_000]).unwrap();
+        let descriptor = |bytes: &[u8]| PageDescriptor {
+            offset: 0,
+            length: bytes.len() as u64,
+            vertices: 100,
+            indices: 3,
+            error: 0.,
+            hash: page_hash(bytes),
+        };
+        assert!(packed.len() < 1212);
+        assert!(matches!(
+            decode_payload(bounds, descriptor(&packed), packed),
+            Err(Error::Length)
+        ));
+        let mut valid = compress_page(vec![0; 1212]).unwrap();
+        assert_eq!(
+            decode_payload(bounds, descriptor(&valid), valid.clone())
+                .unwrap()
+                .len(),
+            1212
+        );
+        valid.push(0);
+        assert!(matches!(
+            decode_payload(bounds, descriptor(&valid), valid),
+            Err(Error::Length)
+        ));
+    }
+
     #[test]
     fn multilevel_roundtrip_compacts_and_preserves_cut_coverage() {
         let source = source();

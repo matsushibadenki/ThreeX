@@ -29,7 +29,7 @@ pub struct PageDescriptor {
     pub hash: [u8; 32],
 }
 impl PageDescriptor {
-    pub(crate) fn size(&self) -> Result<usize, AssetPageError> {
+    pub fn decoded_size(&self) -> Result<usize, AssetPageError> {
         if self.vertices < 3 || self.indices < 3 || !self.indices.is_multiple_of(3) {
             return Err(AssetPageError::Geometry);
         }
@@ -37,10 +37,14 @@ impl PageDescriptor {
         if size > MAX_PAGE_BYTES {
             return Err(AssetPageError::Limit);
         }
-        if size != self.length {
+        Ok(size as usize)
+    }
+    pub(crate) fn size(&self) -> Result<usize, AssetPageError> {
+        let size = self.decoded_size()?;
+        if size as u64 != self.length {
             return Err(AssetPageError::Length);
         }
-        Ok(size as usize)
+        Ok(size)
     }
 }
 #[derive(Clone, Debug)]
@@ -96,7 +100,7 @@ impl AssetManifest {
         if header.len() != HEADER_BYTES {
             return Err(AssetPageError::Length);
         }
-        if &header[..8] == b"THREEXA2" {
+        if matches!(&header[..8], b"THREEXA2" | b"THREEXA3") {
             return crate::hierarchy_asset::HierarchyManifest::encoded_len(header);
         }
         if &header[..8] != MAGIC {
@@ -117,7 +121,7 @@ impl AssetManifest {
     }
     pub fn decode(bytes: &[u8], expected: AssetRef) -> Result<Self, AssetPageError> {
         let header = bytes.get(..HEADER_BYTES).ok_or(AssetPageError::Length)?;
-        if &header[..8] == b"THREEXA2" {
+        if matches!(&header[..8], b"THREEXA2" | b"THREEXA3") {
             let m = crate::hierarchy_asset::HierarchyManifest::decode(bytes, expected)?;
             let pages = (0..m.hierarchy().nodes().len() as u32)
                 .map(|n| m.page(n).unwrap())
@@ -224,13 +228,16 @@ impl AssetManifest {
     /// Takes ownership of a single bounded input buffer; no whole-asset copy or expansion.
     pub fn decode_page(&self, level: u32, bytes: Vec<u8>) -> Result<ValidatedPage, AssetPageError> {
         let p = self.page(level).ok_or(AssetPageError::Format)?;
-        validate_payload(
-            self.hierarchy
-                .as_ref()
-                .map_or(self.bounds, |h| h.nodes()[level as usize].bounds),
-            p,
-            &bytes,
-        )?;
+        let bounds = self
+            .hierarchy
+            .as_ref()
+            .map_or(self.bounds, |h| h.nodes()[level as usize].bounds);
+        let bytes = if self.is_hierarchical() {
+            crate::hierarchy_asset::decode_payload(bounds, p, bytes)?
+        } else {
+            validate_payload(bounds, p, &bytes)?;
+            bytes
+        };
         Ok(ValidatedPage {
             reference: self.reference,
             level,
@@ -251,6 +258,13 @@ pub(crate) fn validate_payload(
     if page_hash(bytes) != p.hash {
         return Err(AssetPageError::Checksum);
     }
+    validate_geometry(bounds, p, bytes)
+}
+pub(crate) fn validate_geometry(
+    bounds: [f32; 6],
+    p: PageDescriptor,
+    bytes: &[u8],
+) -> Result<(), AssetPageError> {
     let vertex_bytes = p.vertices as usize * 12;
     for v in bytes[..vertex_bytes].as_chunks::<12>().0 {
         for i in 0..3 {
@@ -392,7 +406,7 @@ mod tests {
             assert!(manifest.decode_page(0, bytes).is_err());
         }
         let mut bad = manifest;
-        bad[7] = b'3';
+        bad[7] = b'9';
         assert!(matches!(
             AssetManifest::decode(&bad, reference),
             Err(AssetPageError::UnsupportedVersion)

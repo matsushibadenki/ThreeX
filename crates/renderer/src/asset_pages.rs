@@ -176,7 +176,10 @@ impl<T> PagePool<T> {
         {
             return Ok(PageAdmission::Load(p.request));
         }
-        if descriptor.length > self.max_bytes.saturating_sub(self.used) {
+        let decoded_bytes = descriptor
+            .decoded_size()
+            .map_err(|_| PageFailure::InvalidPage)? as u64;
+        if decoded_bytes > self.max_bytes.saturating_sub(self.used) {
             return Err(PageFailure::Capacity);
         }
         let handle = self.resources.reserve().ok_or(PageFailure::Capacity)?;
@@ -185,13 +188,13 @@ impl<T> PagePool<T> {
             reference: key.0,
             level,
         };
-        self.used += descriptor.length;
+        self.used += decoded_bytes;
         self.pending.insert(
             handle,
             Pending {
                 guard,
                 request,
-                bytes: descriptor.length,
+                bytes: decoded_bytes,
             },
         );
         Ok(PageAdmission::Load(request))

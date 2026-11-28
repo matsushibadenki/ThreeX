@@ -52,3 +52,43 @@ Universal-3DとのRust Document所有・world bounds・差分更新の契約を�
 English: THREEXA2 persists parent-first multilevel LOD metadata and independently checksummed compact pages. Publication never overwrites an existing asset; readers bound metadata and read one requested page at a time. THREEXA1 and the current renderer path remain unchanged. Worker/GPU code is connected; background building remains Next and GPU output remains unverified; cross-platform durability and GPU validation are Pending.
 
 简体中文：THREEXA2保存父节点优先的多层LOD metadata和独立校验的compact page。发布不覆盖已有asset；读取限制metadata大小且仅读取请求的page。保留THREEXA1和现有绘制路径。已连接worker／GPU代码，后台构建仍为Next，实机GPU验证仍为Pending，跨平台持久性与实机GPU验证保持Pending。
+
+### THREEXA3 page compression
+
+🟢 [Done] THREEXA3 retains the THREEXA2 header and descriptor layout with a
+new magic. The descriptor length is the stored byte count. Decoded length
+is derived from vertex and index counts and limited to 1 MiB. Equal lengths
+indicate a raw page. A shorter extent contains one raw DEFLATE stream, and
+the writer stores raw bytes if compression cannot reduce the size. The hash
+covers stored bytes and is checked before expansion. The decoder allocates
+exactly the declared decoded size and requires both exact input consumption
+and exact output length at stream end. Expanded positions and indices pass
+the existing geometry checks.
+
+The background builder publishes THREEXA3. The explicit legacy writer
+continues to publish THREEXA2, and both readers accept THREEXA2 and
+THREEXA3. The unified asset reader also accepts THREEXA1. Disk request
+budgets use stored sizes, GPU page budgets use decoded sizes, and loader
+leases reserve up to one additional 1 MiB input buffer. Codec internal
+scratch is separate from the two payload buffers.
+
+日本語：geometryは可逆圧縮し、展開後のサイズを最大1 MiBに制限する。
+破損した子ページでは親LOD、rootページの破損ではproxyを維持する。
+简体中文：几何页面采用无损压缩，解压上限为1 MiB。子页损坏时保留父LOD，根页损坏时保留代理。
+
+#### Capacity and read time
+
+A 128 × 128 planar grid (16,384 vertices, 32,258 triangles) was saved in both
+formats. The read benchmark reuses open readers, alternates read order and
+measures 100 warm-cache iterations per format after 20 warmups. It includes
+seek/read, hash, expansion and geometry validation. Decoded vertices and
+indices match byte for byte.
+
+| Format | File bytes | Median | p95 |
+| --- | ---: | ---: | ---: |
+| THREEXA2 | 583,864 | 1.049 ms | 1.094 ms |
+| THREEXA3 | 139,368 | 1.005 ms | 1.029 ms |
+
+```sh
+cargo test --release -p threex-storage compressed_grid_read_comparison -- --ignored --nocapture
+```

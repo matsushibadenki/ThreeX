@@ -5,3 +5,4 @@ edition = "2024"
 [dependencies]
 bytemuck.workspace = true
 sha2 = "0.10.9"
+flate2 = "1.1"

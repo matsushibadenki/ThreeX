@@ -523,6 +523,9 @@ fn root_then_detail_automatically_continue_under_one_lease_and_skip_closed_surfa
 }
 
 fn hierarchy_fixture(path: &Path) -> AssetRef {
+    hierarchy_fixture_format(path, false)
+}
+fn hierarchy_fixture_format(path: &Path, compressed: bool) -> AssetRef {
     use threex_core::{
         cluster_builder::{ClusterBudget, ParentGeometryBudget, SimplifiedClusters},
         simplify::SimplifyBudget,
@@ -567,13 +570,12 @@ fn hierarchy_fixture(path: &Path) -> AssetRef {
         },
     )
     .unwrap();
-    crate::hierarchy_asset::write_hierarchy_asset(
-        path,
-        AssetId::from_bytes([82; 16]).unwrap(),
-        1,
-        &source,
-        1024 * 1024,
-    )
+    let id = AssetId::from_bytes([82; 16]).unwrap();
+    if compressed {
+        crate::hierarchy_asset::write_compressed_hierarchy_asset(path, id, 1, &source, 1024 * 1024)
+    } else {
+        crate::hierarchy_asset::write_hierarchy_asset(path, id, 1, &source, 1024 * 1024)
+    }
     .unwrap()
 }
 struct RecordingSource(Arc<Mutex<Vec<(u32, bool)>>>);
@@ -715,16 +717,22 @@ fn hierarchy_undo_aba_rejects_old_root_then_restart_loads_current_reference() {
 #[test]
 fn hierarchy_page_failure_and_capacity_stop_without_publishing_partial_children() {
     use std::io::{Seek, SeekFrom, Write};
-    for mode in 0..3 {
+    for mode in 0..5 {
         let t = Temp::new();
         let path = t.0.join("hierarchy");
-        let reference = hierarchy_fixture(&path);
+        let reference = hierarchy_fixture_format(&path, mode >= 3);
         let reader = crate::asset_pages::AssetReader::open(&path, reference).unwrap();
-        let root_bytes = reader.manifest().page(0).unwrap().length;
-        if mode == 2 {
-            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            file.seek(SeekFrom::Start(reader.manifest().page(1).unwrap().offset))
+        let root_bytes = reader.manifest().page(0).unwrap().decoded_size().unwrap() as u64;
+        if mode >= 2 {
+            let descriptor = reader
+                .manifest()
+                .page(if mode == 4 { 0 } else { 1 })
                 .unwrap();
+            if mode >= 3 {
+                assert!(descriptor.length < descriptor.decoded_size().unwrap() as u64);
+            }
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(descriptor.offset)).unwrap();
             file.write_all(&[0xff; 4]).unwrap();
         }
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -750,11 +758,11 @@ fn hierarchy_page_failure_and_capacity_stop_without_publishing_partial_children(
         load(&c, &mut next, target, 1, path, true);
         let stats = idle(&c, &mut next);
         assert_eq!(stats.failed, 1);
-        assert_eq!(stats.completed, if mode == 0 { 0 } else { 1 });
+        assert_eq!(stats.completed, if mode == 0 || mode == 4 { 0 } else { 1 });
         assert_eq!(stats.reserved_payload_bytes, 0);
         assert_eq!(stats.reserved_manifest_bytes, 0);
         assert!(log.lock().unwrap().iter().all(|&lod| lod
-            == if mode == 0 {
+            == if mode == 0 || mode == 4 {
                 Lod::BoundsProxy
             } else {
                 Lod::Root

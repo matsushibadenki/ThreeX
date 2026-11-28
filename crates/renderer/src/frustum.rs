@@ -11,6 +11,12 @@ pub(crate) struct Frustum {
     asset_hiz_pipeline: Option<wgpu::ComputePipeline>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Options<'a> {
+    pub hiz: Option<(&'a wgpu::TextureView, [u32; 2])>,
+    pub timing: Option<&'a crate::gpu_timing::GpuTiming>,
+}
+
 pub(crate) struct Dispatch {
     pub args: wgpu::Buffer,
     pub visible: wgpu::Buffer,
@@ -127,6 +133,7 @@ impl Frustum {
         camera: &wgpu::Buffer,
         view: (&wgpu::TextureView, [u32; 2]),
         jobs: &[[u32; 12]],
+        timing: Option<&crate::gpu_timing::GpuTiming>,
     ) -> Option<wgpu::Buffer> {
         let (pyramid, size) = view;
         let pipeline = self.asset_hiz_pipeline.as_ref()?;
@@ -184,7 +191,10 @@ impl Frustum {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: timing.and_then(|t| t.compute(0)),
+        });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(groups, 1, 1);
@@ -199,7 +209,7 @@ impl Frustum {
         camera: &wgpu::Buffer,
         instances: &wgpu::Buffer,
         jobs: &[[u32; 4]],
-        hiz: Option<(&wgpu::TextureView, [u32; 2])>,
+        options: Options<'_>,
     ) -> Option<Vec<Dispatch>> {
         if !instances.usage().contains(wgpu::BufferUsages::STORAGE) {
             return None;
@@ -208,7 +218,9 @@ impl Frustum {
         Some(
             parts
                 .into_iter()
-                .map(|part| self.encode_partition(device, encoder, camera, instances, part, hiz))
+                .map(|part| {
+                    self.encode_partition(device, encoder, camera, instances, part, options)
+                })
                 .collect(),
         )
     }
@@ -220,7 +232,7 @@ impl Frustum {
         camera: &wgpu::Buffer,
         instances: &wgpu::Buffer,
         part: Partition,
-        hiz: Option<(&wgpu::TextureView, [u32; 2])>,
+        options: Options<'_>,
     ) -> Dispatch {
         let count = part.jobs.len() as u64;
         let counts = part.jobs.iter().map(|job| job[1]).collect();
@@ -245,7 +257,7 @@ impl Frustum {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let hiz = hiz.zip(self.hiz_pipeline.as_ref());
+        let hiz = options.hiz.zip(self.hiz_pipeline.as_ref());
         let viewport = hiz.map(|((_, [width, height]), _)| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Hi-Z viewport"),
@@ -295,7 +307,10 @@ impl Frustum {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
-        let mut pass = encoder.begin_compute_pass(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: options.timing.and_then(|t| t.compute(0)),
+        });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(count.div_ceil(64) as u32, 1, 1);
@@ -352,7 +367,14 @@ mod tests {
         let jobs = [[0, 64, 36, 0], [64, 6, 36, 0]];
         let mut encoder = device.create_command_encoder(&Default::default());
         let dispatches = frustum
-            .encode(&device, &mut encoder, &camera, &data, &jobs, None)
+            .encode(
+                &device,
+                &mut encoder,
+                &camera,
+                &data,
+                &jobs,
+                Options::default(),
+            )
             .unwrap();
         assert!(dispatches.len() > 1);
         let readbacks: Vec<_> = dispatches

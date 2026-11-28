@@ -192,7 +192,7 @@ impl SimplifiedClusters {
 }
 
 /// Bump when parent generation semantics change independently of the file codec.
-pub const PARENT_BUILDER_VERSION: u32 = 1;
+pub const PARENT_BUILDER_VERSION: u32 = 2;
 /// Compute off the Document/UI thread. Exact source bits and every setting are
 /// part of the key; an AssetRef alone is not a geometry-content certificate.
 pub fn generation_key(

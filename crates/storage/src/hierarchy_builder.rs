@@ -1,5 +1,5 @@
 //! Single bounded CPU lane with session-local disk LRU and durable output copies.
-use crate::hierarchy_asset::{HierarchyAssetReader, write_hierarchy_asset};
+use crate::hierarchy_asset::{HierarchyAssetReader, write_compressed_hierarchy_asset};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -526,12 +526,13 @@ impl Cache {
                 SimplifyError::Input => BuildFailure::InvalidInput,
             })?;
             cancelled(job)?;
-            let (manifest, _) = threex_core::hierarchy_asset::HierarchyManifest::prepare(
-                i.reference.id(),
-                i.reference.revision(),
-                &source,
-            )
-            .map_err(|_| BuildFailure::Limit)?;
+            let (manifest, _) =
+                threex_core::hierarchy_asset::HierarchyManifest::prepare_compressed(
+                    i.reference.id(),
+                    i.reference.revision(),
+                    &source,
+                )
+                .map_err(|_| BuildFailure::Limit)?;
             let bytes = manifest.file_len();
             if bytes > self.config.max_cache_bytes {
                 return Err(BuildFailure::Limit);
@@ -549,7 +550,7 @@ impl Cache {
             }
             let name = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
             let path = self.directory.0.join(format!("{name}.a2"));
-            if write_hierarchy_asset(
+            if write_compressed_hierarchy_asset(
                 &path,
                 i.reference.id(),
                 i.reference.revision(),

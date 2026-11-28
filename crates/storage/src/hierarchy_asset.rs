@@ -68,12 +68,37 @@ pub fn write_hierarchy_asset(
     source: &SimplifiedClusters,
     max_file_bytes: u64,
 ) -> Result<AssetRef, PageReadError> {
-    let path = path.as_ref();
+    write_format(path.as_ref(), id, revision, source, max_file_bytes, false)
+}
+
+/// Publishes THREEXA3 with individually compressed pages where beneficial.
+pub fn write_compressed_hierarchy_asset(
+    path: impl AsRef<Path>,
+    id: AssetId,
+    revision: u64,
+    source: &SimplifiedClusters,
+    max_file_bytes: u64,
+) -> Result<AssetRef, PageReadError> {
+    write_format(path.as_ref(), id, revision, source, max_file_bytes, true)
+}
+
+fn write_format(
+    path: &Path,
+    id: AssetId,
+    revision: u64,
+    source: &SimplifiedClusters,
+    max_file_bytes: u64,
+    compress: bool,
+) -> Result<AssetRef, PageReadError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let (manifest, metadata) = HierarchyManifest::prepare(id, revision, source)?;
+    let (manifest, metadata) = if compress {
+        HierarchyManifest::prepare_compressed(id, revision, source)?
+    } else {
+        HierarchyManifest::prepare(id, revision, source)?
+    };
     if manifest.file_len() > max_file_bytes {
         return Err(AssetPageError::Limit.into());
     }
@@ -99,9 +124,19 @@ pub fn write_hierarchy_asset(
     file.write_all(&metadata)?;
     for node in 0..manifest.hierarchy().nodes().len() as u32 {
         let (_, bytes) = encode_page(source, node)?;
-        let page = manifest.decode_page(node, bytes)?;
-        file.write_all(page.vertex_bytes())?;
-        file.write_all(page.index_bytes())?;
+        let bytes = if compress {
+            threex_core::hierarchy_asset::compress_page(bytes)?
+        } else {
+            bytes
+        };
+        if compress {
+            manifest.decode_page(node, bytes.clone())?;
+            file.write_all(&bytes)?;
+        } else {
+            let page = manifest.decode_page(node, bytes)?;
+            file.write_all(page.vertex_bytes())?;
+            file.write_all(page.index_bytes())?;
+        }
     }
     file.sync_all()?;
     drop(file);
@@ -177,6 +212,87 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    #[ignore = "warm filesystem cache benchmark"]
+    fn compressed_grid_read_comparison() {
+        use threex_core::{
+            lod_hierarchy::{LodHierarchy, LodNode},
+            simplify::{SimplifiedMesh, SimplifyStop},
+        };
+        let temp = Temp::new();
+        const SIDE: u32 = 128;
+        let vertices = (0..SIDE * SIDE)
+            .map(|i| [(i % SIDE) as f32, (i / SIDE) as f32, 0.])
+            .collect();
+        let mut triangles = Vec::new();
+        for y in 0..SIDE - 1 {
+            for x in 0..SIDE - 1 {
+                let a = y * SIDE + x;
+                triangles.extend([[a, a + 1, a + SIDE], [a + 1, a + SIDE + 1, a + SIDE]]);
+            }
+        }
+        let source = SimplifiedClusters {
+            vertices,
+            hierarchy: LodHierarchy::new(
+                vec![LodNode {
+                    bounds: [0., 0., 0., 127., 127., 0.],
+                    error: 0.,
+                    page: 0,
+                    children: vec![],
+                }],
+                1,
+            )
+            .unwrap(),
+            meshes: vec![SimplifiedMesh {
+                triangles,
+                error: 0.,
+                vertex_remap: Default::default(),
+                attempts: 0,
+                stop: SimplifyStop::Target,
+            }],
+        };
+        let id = AssetId::from_bytes([73; 16]).unwrap();
+        let raw = temp.0.join("grid.a2");
+        let packed = temp.0.join("grid.a3");
+        let a = write_hierarchy_asset(&raw, id, 1, &source, 1024 * 1024).unwrap();
+        let b = write_compressed_hierarchy_asset(&packed, id, 1, &source, 1024 * 1024).unwrap();
+        let mut raw_reader = crate::asset_pages::AssetReader::open(&raw, a).unwrap();
+        let mut packed_reader = crate::asset_pages::AssetReader::open(&packed, b).unwrap();
+        let expected = raw_reader.read_page(0).unwrap();
+        let actual = packed_reader.read_page(0).unwrap();
+        assert_eq!(expected.vertex_bytes(), actual.vertex_bytes());
+        assert_eq!(expected.index_bytes(), actual.index_bytes());
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..120 {
+            let readers = if i % 2 == 0 {
+                [(0, &mut raw_reader), (1, &mut packed_reader)]
+            } else {
+                [(1, &mut packed_reader), (0, &mut raw_reader)]
+            };
+            for (index, reader) in readers {
+                let start = std::time::Instant::now();
+                let page = reader.read_page(0).unwrap();
+                std::hint::black_box(page);
+                let elapsed = start.elapsed().as_secs_f64() * 1_000.;
+                if i >= 20 {
+                    samples[index].push(elapsed);
+                }
+            }
+        }
+        for ((label, path), values) in [("THREEXA2", raw), ("THREEXA3", packed)]
+            .into_iter()
+            .zip(&mut samples)
+        {
+            values.sort_by(f64::total_cmp);
+            println!(
+                "{label}: {} bytes, median {:.3} ms, p95 {:.3} ms",
+                std::fs::metadata(path).unwrap().len(),
+                (values[49] + values[50]) / 2.,
+                values[94]
+            );
+        }
+    }
+
     #[test]
     fn publish_reopen_and_overwrite_failure_keep_the_original_asset() {
         let temp = Temp::new();

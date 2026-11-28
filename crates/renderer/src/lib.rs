@@ -13,7 +13,9 @@ mod cluster_lod;
 mod frustum;
 mod gather;
 pub mod geometry;
+mod gpu_timing;
 mod hiz;
+pub use gpu_timing::{FEATURES as GPU_TIMING_FEATURES, GpuFrameTiming};
 pub mod mesh_resources;
 pub mod resource_handles;
 use mesh_resources::{MeshBudget, MeshBudgetStatus, MeshCache};
@@ -101,6 +103,7 @@ pub struct Renderer {
     gpu_culling: bool,
     hiz: Option<hiz::HiZ>,
     hiz_enabled: bool,
+    gpu_timing: Option<gpu_timing::GpuTiming>,
     cluster_lod: Option<cluster_lod::ClusterLod>,
     gather_plans: gather::PlanCache,
     instances: wgpu::Buffer,
@@ -219,6 +222,7 @@ impl Renderer {
             gpu_culling: false,
             hiz,
             hiz_enabled: false,
+            gpu_timing: None,
             cluster_lod,
             gather_plans: Default::default(),
             instances,
@@ -497,7 +501,23 @@ impl Renderer {
             &self.camera,
             (pyramid, viewport),
             &jobs,
+            self.gpu_timing.as_ref(),
         )
+    }
+
+    /// Starts opt-in GPU stage timing if pass timestamps were enabled on the device.
+    pub fn set_gpu_timing(&mut self, enabled: bool) -> bool {
+        if !enabled {
+            self.gpu_timing = None;
+        } else if self.gpu_timing.is_none() {
+            self.gpu_timing = gpu_timing::GpuTiming::new(&self.device);
+        }
+        self.gpu_timing.is_some()
+    }
+
+    /// Polls one pending sample without waiting. Frames during readback skip profiling.
+    pub fn take_gpu_timing(&mut self) -> Option<GpuFrameTiming> {
+        self.gpu_timing.as_mut()?.take(&self.device, &self.queue)
     }
 
     pub fn render(
@@ -750,10 +770,14 @@ impl Renderer {
                 hierarchy_cuts.insert(source, (selected, gpu));
             }
         }
-        let cluster_args = self
-            .cluster_lod
-            .as_ref()
-            .and_then(|compute| compute.encode(&self.device, &mut encoder, &cluster_candidates));
+        let cluster_args = self.cluster_lod.as_ref().and_then(|compute| {
+            compute.encode(
+                &self.device,
+                &mut encoder,
+                &cluster_candidates,
+                self.gpu_timing.as_ref(),
+            )
+        });
         let primitive_cost =
             self.batches
                 .geometry_draws()
@@ -912,14 +936,22 @@ impl Renderer {
         let hiz_allowed = collect_depth_key && !depth_key_overflow;
         let viewport = [width, height];
         let stamp = scene.stamp();
+        let mut hiz_unchanged = false;
         let hiz_view = self.hiz.as_mut().and_then(|hiz| {
-            if hiz_allowed && hiz.matches(&stamp, vp, viewport, &depth_key) {
+            hiz_unchanged = hiz_allowed && hiz.matches(&stamp, vp, viewport, &depth_key);
+            if hiz_unchanged {
                 hiz.view()
             } else {
                 hiz.invalidate();
                 None
             }
         });
+        let build_hiz = hiz_allowed
+            && hiz_view.is_none()
+            && self
+                .hiz
+                .as_ref()
+                .is_some_and(|hiz| hiz.should_build(hiz_unchanged));
         let asset_hiz_args = hiz_view.as_ref().and_then(|pyramid| {
             self.encode_asset_occlusion(&mut encoder, scene, &depth_key, pyramid, viewport)
         });
@@ -953,7 +985,10 @@ impl Renderer {
                 &self.camera,
                 instances,
                 &jobs,
-                hiz_view.as_ref().map(|pyramid| (pyramid, viewport)),
+                frustum::Options {
+                    hiz: hiz_view.as_ref().map(|pyramid| (pyramid, viewport)),
+                    timing: self.gpu_timing.as_ref(),
+                },
             )
         });
         if self.size != (width, height) {
@@ -1000,11 +1035,15 @@ impl Renderer {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.),
-                        store: wgpu::StoreOp::Store,
+                        store: if build_hiz {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.gpu_timing.as_ref().and_then(|timing| timing.render()),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.pipeline);
@@ -1083,11 +1122,21 @@ impl Renderer {
         if hiz_allowed
             && hiz_view.is_none()
             && let Some(hiz) = &mut self.hiz
-            && hiz.build(&self.device, &mut encoder, &depth, viewport)
         {
-            hiz.remember(stamp, vp, viewport, depth_key);
+            let hiz_built = build_hiz
+                && hiz.build(
+                    &self.device,
+                    &mut encoder,
+                    &depth,
+                    viewport,
+                    self.gpu_timing.as_ref(),
+                );
+            hiz.remember(stamp, vp, viewport, depth_key, hiz_built);
         }
         self.queue.submit([encoder.finish()]);
+        if let Some(timing) = &mut self.gpu_timing {
+            timing.submitted(&self.queue);
+        }
     }
 }
 

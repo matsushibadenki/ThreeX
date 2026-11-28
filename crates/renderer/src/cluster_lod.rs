@@ -26,6 +26,7 @@ impl ClusterLod {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         candidates: &[Candidate],
+        timing: Option<&crate::gpu_timing::GpuTiming>,
     ) -> Option<wgpu::Buffer> {
         let count = candidates.len() as u64;
         let limits = device.limits();
@@ -63,7 +64,10 @@ impl ClusterLod {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: timing.and_then(|t| t.compute(0)),
+        });
         pass.set_pipeline(&self.0);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(count.div_ceil(64) as u32, 1, 1);
@@ -135,7 +139,9 @@ mod tests {
             }
         }
         let mut encoder = device.create_command_encoder(&Default::default());
-        let args = selector.encode(&device, &mut encoder, &candidates).unwrap();
+        let args = selector
+            .encode(&device, &mut encoder, &candidates, None)
+            .unwrap();
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: args.size(),
