@@ -296,7 +296,7 @@ impl NativeSurfaces {
         }
         let page = page.and_then(|page| {
             if target.backend.asset_resident(manifest.reference(), level)
-                || registered_total.saturating_add(page.byte_len()) <= usage.limit_bytes
+                || registered_total.saturating_add(page.gpu_bytes()) <= usage.limit_bytes
             {
                 Ok(page)
             } else {
@@ -661,10 +661,13 @@ impl SurfaceBackend for WgpuSurface {
         let reference = manifest.reference();
         let before = self.renderer.asset_manifests.contains_key(&reference);
         let mut uploaded = false;
-        let result = match self
-            .renderer
-            .request_asset_page(document, entity, manifest, level)
-        {
+        let result = match self.renderer.request_asset_page_format(
+            document,
+            entity,
+            manifest,
+            level,
+            page.as_ref().is_ok_and(|p| p.quantized_grid().is_some()),
+        ) {
             Ok(PageAdmission::Resident(_)) => Ok(()),
             Ok(PageAdmission::Load(request)) => self
                 .renderer

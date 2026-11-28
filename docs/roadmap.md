@@ -243,8 +243,11 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 
 - 同じassetはgeometryを共有し、Instanceは配置・必要な状態だけ保持する。materialも参照共有する。
 - 🟢 [Done] THREEXA3の可逆geometry page圧縮と上限付き展開。旧形式・破損fallbackを検証（[仕様と測定結果](hierarchy-asset-format.md)）。
-- 🟠 [Next] 頂点の局所量子化とlocal indexで、圧縮率と展開後の容量を比較する。
-- 🔴 [Later] texture mip streaming。
+- 🟢 [Done] THREEXA4のアセット局所頂点量子化と16-bit local index。誤差・容量・読み込みを比較（[仕様と測定結果](hierarchy-asset-format.md)）。
+- 🟢 [Done] THREEXA4のGPU直接描画と常駐容量削減。Metalで旧形式との画像照合、破損fallback、性能を検証（[測定結果](hierarchy-asset-format.md)）。
+- 🟢 [Done] RGBA8 mipページの上限付き読み込み、GPU常駐、粗いmipへのfallback。Metalで描画を検証し、全mip一括ロードと比較（[仕様と測定結果](texture-mip-streaming.md)）。
+- 🟢 [Done] Rust RendererのUV付きメッシュとマテリアルにmip streamingを接続。画面上の投影サイズに応じた詳細要求とテクスチャ間の共有予算を実装し、Metalで予算超過・破損時の描画を検証（[仕様と再現手順](texture-mip-streaming.md)）。
+- 🟠 [Next] UV付きマテリアルを永続Documentとネイティブホストの非同期ローダーに接続し、完了通知から再描画を要求する。
 - 圧縮率だけでなく展開時間・一時メモリ・誤差・random access効率を比較して方式を選ぶ。
 - 計測frame時間に応じてscreen-space error・描画解像度・先読み量・frame当たりupload量を調整する。
 - 品質変更には上下限とhysteresisを設け、負荷変動でLOD／解像度が往復し続けないようにする。

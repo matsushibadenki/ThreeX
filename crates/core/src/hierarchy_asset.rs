@@ -13,6 +13,7 @@ pub const NODE_BYTES: usize = 88;
 pub const MAX_NODES: usize = 4096;
 pub const MAX_MANIFEST_BYTES: usize = HEADER_BYTES + NODE_BYTES * MAX_NODES;
 const MAGIC: &[u8; 8] = b"THREEXA2";
+const QUANTIZED_MAGIC: &[u8; 8] = b"THREEXA4";
 const COMPRESSED_MAGIC: &[u8; 8] = b"THREEXA3";
 #[derive(Clone, Debug)]
 pub struct HierarchyManifest {
@@ -20,6 +21,7 @@ pub struct HierarchyManifest {
     hierarchy: LodHierarchy,
     pages: Vec<PageDescriptor>,
     file_len: u64,
+    quantized: bool,
 }
 #[derive(Debug)]
 pub struct HierarchyPage {
@@ -46,6 +48,9 @@ impl HierarchyPage {
     }
 }
 impl HierarchyManifest {
+    pub fn is_quantized(&self) -> bool {
+        self.quantized
+    }
     pub fn reference(&self) -> AssetRef {
         self.reference
     }
@@ -62,7 +67,10 @@ impl HierarchyManifest {
         if header.len() != HEADER_BYTES {
             return Err(Error::Length);
         }
-        if &header[..8] != MAGIC && &header[..8] != COMPRESSED_MAGIC {
+        if &header[..8] != MAGIC
+            && &header[..8] != COMPRESSED_MAGIC
+            && &header[..8] != QUANTIZED_MAGIC
+        {
             return Err(if header[..7] == MAGIC[..7] {
                 Error::UnsupportedVersion
             } else {
@@ -113,8 +121,13 @@ impl HierarchyManifest {
                 error: f32::from_le_bytes(b[24..28].try_into().unwrap()),
                 hash: b[28..60].try_into().unwrap(),
             };
-            if &header[..8] == COMPRESSED_MAGIC {
-                if p.length == 0 || p.length > p.decoded_size()? as u64 {
+            if &header[..8] != MAGIC {
+                let size = if &header[..8] == QUANTIZED_MAGIC {
+                    quantized_size(p)?
+                } else {
+                    p.decoded_size()?
+                };
+                if p.length == 0 || p.length > size as u64 {
                     return Err(Error::Length);
                 }
             } else {
@@ -158,15 +171,17 @@ impl HierarchyManifest {
             hierarchy,
             pages,
             file_len,
+            quantized: &header[..8] == QUANTIZED_MAGIC,
         })
     }
     pub fn decode_page(&self, node: u32, bytes: Vec<u8>) -> Result<HierarchyPage, Error> {
         let descriptor = self.page(node).ok_or(Error::Format)?;
-        let bytes = decode_payload(
-            self.hierarchy.nodes()[node as usize].bounds,
-            descriptor,
-            bytes,
-        )?;
+        let bounds = self.hierarchy.nodes()[node as usize].bounds;
+        let bytes = if self.quantized {
+            decode_quantized_payload(self.hierarchy.nodes()[0].bounds, bounds, descriptor, bytes)?
+        } else {
+            decode_payload(bounds, descriptor, bytes)?
+        };
         Ok(HierarchyPage {
             reference: self.reference,
             node,
@@ -180,20 +195,27 @@ impl HierarchyManifest {
         revision: u64,
         source: &SimplifiedClusters,
     ) -> Result<(Self, Vec<u8>), Error> {
-        Self::prepare_format(id, revision, source, false)
+        Self::prepare_format(id, revision, source, MAGIC)
     }
     pub fn prepare_compressed(
         id: AssetId,
         revision: u64,
         source: &SimplifiedClusters,
     ) -> Result<(Self, Vec<u8>), Error> {
-        Self::prepare_format(id, revision, source, true)
+        Self::prepare_format(id, revision, source, COMPRESSED_MAGIC)
+    }
+    pub fn prepare_quantized(
+        id: AssetId,
+        revision: u64,
+        source: &SimplifiedClusters,
+    ) -> Result<(Self, Vec<u8>), Error> {
+        Self::prepare_format(id, revision, source, QUANTIZED_MAGIC)
     }
     fn prepare_format(
         id: AssetId,
         revision: u64,
         source: &SimplifiedClusters,
-        compress: bool,
+        magic: &[u8; 8],
     ) -> Result<(Self, Vec<u8>), Error> {
         let nodes = source.hierarchy.nodes();
         if nodes.is_empty() || nodes.len() > MAX_NODES || source.meshes.len() != nodes.len() {
@@ -208,6 +230,7 @@ impl HierarchyManifest {
                 parents[child] = i as u32;
             }
         }
+        let grid = nodes[0].bounds;
         let mut offset = (HEADER_BYTES + nodes.len() * NODE_BYTES) as u64;
         let mut records = Vec::with_capacity(nodes.len() * NODE_BYTES);
         for (i, n) in nodes.iter().enumerate() {
@@ -217,26 +240,49 @@ impl HierarchyManifest {
             {
                 return Err(Error::Geometry);
             }
-            let (vertices, bytes) = encode_page(source, i as u32)?;
-            let bytes = if compress {
-                compress_page(bytes)?
+            let (vertices, bytes) = if magic == QUANTIZED_MAGIC {
+                encode_quantized_page(source, i as u32)?
             } else {
-                bytes
+                let (vertices, bytes) = encode_page(source, i as u32)?;
+                (
+                    vertices,
+                    if magic == COMPRESSED_MAGIC {
+                        compress_page(bytes)?
+                    } else {
+                        bytes
+                    },
+                )
             };
+            let mut bounds = n.bounds;
+            let mut error = n.error;
+            if magic == QUANTIZED_MAGIC {
+                for axis in 0..3 {
+                    let min = grid[axis];
+                    let max = grid[axis + 3];
+                    bounds[axis] =
+                        bounds[axis].min(dequantize(quantize(bounds[axis], min, max), min, max));
+                    bounds[axis + 3] = bounds[axis + 3].max(dequantize(
+                        quantize(bounds[axis + 3], min, max),
+                        min,
+                        max,
+                    ));
+                }
+                error = ((f64::from(error) + quantization_error(grid)) as f32).next_up();
+            }
             records.extend(offset.to_le_bytes());
             records.extend((bytes.len() as u64).to_le_bytes());
             records.extend(vertices.to_le_bytes());
             records.extend((source.meshes[i].triangles.len() as u32 * 3).to_le_bytes());
-            records.extend(n.error.to_le_bytes());
+            records.extend(error.to_le_bytes());
             records.extend(page_hash(&bytes));
-            for x in n.bounds {
+            for x in bounds {
                 records.extend(x.to_le_bytes());
             }
             records.extend(parents[i].to_le_bytes());
             offset += bytes.len() as u64;
         }
         let mut bytes = Vec::with_capacity(HEADER_BYTES + records.len());
-        bytes.extend(if compress { COMPRESSED_MAGIC } else { MAGIC });
+        bytes.extend(magic);
         bytes.extend(id.bytes());
         bytes.extend(revision.to_le_bytes());
         for x in nodes[0].bounds {
@@ -269,7 +315,12 @@ pub(crate) fn decode_payload(
     p: PageDescriptor,
     bytes: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
-    let size = p.decoded_size()?;
+    let decoded = expand_stream(p, bytes, p.decoded_size()?)?;
+    validate_geometry(bounds, p, &decoded)?;
+    Ok(decoded)
+}
+
+fn expand_stream(p: PageDescriptor, bytes: Vec<u8>, size: usize) -> Result<Vec<u8>, Error> {
     if bytes.len() as u64 != p.length || bytes.len() > size || bytes.is_empty() {
         return Err(Error::Length);
     }
@@ -292,8 +343,123 @@ pub(crate) fn decode_payload(
     } else {
         bytes
     };
-    validate_geometry(bounds, p, &bytes)?;
     Ok(bytes)
+}
+
+fn quantized_size(p: PageDescriptor) -> Result<usize, Error> {
+    if p.vertices > 65_536 {
+        return Err(Error::Limit);
+    }
+    Ok(p.decoded_size()? / 2)
+}
+
+fn quantize(value: f32, min: f32, max: f32) -> u16 {
+    if min == max {
+        return 0;
+    }
+    let min = f64::from(min);
+    ((f64::from(value) - min) / (f64::from(max) - min) * 65535.).round() as u16
+}
+fn dequantize(value: u16, min: f32, max: f32) -> f32 {
+    match value {
+        0 => min,
+        u16::MAX => max,
+        _ => ((f64::from(min) + (f64::from(max) - f64::from(min)) * f64::from(value) / 65535.)
+            as f32)
+            .clamp(min, max),
+    }
+}
+
+/// Conservative Euclidean error bound for points quantized on the asset grid.
+pub fn quantization_error(grid: [f32; 6]) -> f64 {
+    (0..3)
+        .map(|axis| {
+            let min = f64::from(grid[axis]);
+            let max = f64::from(grid[axis + 3]);
+            if min == max {
+                0.
+            } else {
+                (max - min) / 131070. + max.abs().max(min.abs()) * f64::from(f32::EPSILON)
+            }
+        })
+        .fold(0., f64::hypot)
+}
+
+pub fn encode_quantized_page(
+    source: &SimplifiedClusters,
+    node: u32,
+) -> Result<(u32, Vec<u8>), Error> {
+    let (vertices, bytes) = encode_page(source, node)?;
+    if vertices > 65_536 {
+        return Err(Error::Limit);
+    }
+    let grid = source.hierarchy.nodes()[0].bounds;
+    let (positions, indices) = bytes.split_at(vertices as usize * 12);
+    let mut packed = Vec::with_capacity(bytes.len() / 2);
+    for vertex in positions.as_chunks::<12>().0 {
+        for (axis, coordinate) in vertex.as_chunks::<4>().0.iter().enumerate() {
+            let code = quantize(f32::from_le_bytes(*coordinate), grid[axis], grid[axis + 3]);
+            packed.extend(code.to_le_bytes());
+        }
+    }
+    for index in indices.as_chunks::<4>().0 {
+        packed.extend(
+            u16::try_from(u32::from_le_bytes(*index))
+                .map_err(|_| Error::Geometry)?
+                .to_le_bytes(),
+        );
+    }
+    Ok((vertices, compress_page(packed)?))
+}
+
+pub(crate) fn decode_quantized_payload(
+    grid: [f32; 6],
+    bounds: [f32; 6],
+    p: PageDescriptor,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
+    let packed = expand_stream(p, bytes, quantized_size(p)?)?;
+    let (positions, indices) = packed.split_at(p.vertices as usize * 6);
+    let mut decoded = Vec::with_capacity(p.decoded_size()?);
+    for vertex in positions.as_chunks::<6>().0 {
+        for (axis, coordinate) in vertex.as_chunks::<2>().0.iter().enumerate() {
+            let value = dequantize(u16::from_le_bytes(*coordinate), grid[axis], grid[axis + 3]);
+            decoded.extend(value.to_le_bytes());
+        }
+    }
+    for index in indices.as_chunks::<2>().0 {
+        decoded.extend(u32::from(u16::from_le_bytes(*index)).to_le_bytes());
+    }
+    validate_geometry(bounds, p, &decoded)?;
+    Ok(decoded)
+}
+
+pub(crate) fn decode_gpu_payload(
+    grid: [f32; 6],
+    bounds: [f32; 6],
+    p: PageDescriptor,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
+    let packed = expand_stream(p, bytes, quantized_size(p)?)?;
+    let (vertices, indices) = packed.split_at(p.vertices as usize * 6);
+    let mut gpu = Vec::with_capacity(p.vertices as usize * 8 + indices.len());
+    for vertex in vertices.as_chunks::<6>().0 {
+        for (axis, code) in vertex.as_chunks::<2>().0.iter().enumerate() {
+            let x = dequantize(u16::from_le_bytes(*code), grid[axis], grid[axis + 3]);
+            if x < bounds[axis] || x > bounds[axis + 3] {
+                return Err(Error::Bounds);
+            }
+        }
+        gpu.extend(vertex);
+        gpu.extend([0, 0]); // Uint16x4 is the portable vertex format.
+    }
+    for index in indices.as_chunks::<2>().0 {
+        if u32::from(u16::from_le_bytes(*index)) >= p.vertices {
+            return Err(Error::Geometry);
+        }
+    }
+    gpu.extend(indices);
+    Ok(gpu)
 }
 
 /// Compact referenced source IDs without welding equal positions or changing winding.
@@ -389,6 +555,48 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn quantized_page_checks_local_indices_and_preserves_shared_positions() {
+        let source = source();
+        let id = AssetId::from_bytes([63; 16]).unwrap();
+        let (manifest, _) = HierarchyManifest::prepare_quantized(id, 1, &source).unwrap();
+        let mut shared = BTreeMap::new();
+        let mut repeated = 0;
+        for node in 0..manifest.hierarchy.nodes().len() as u32 {
+            let (_, raw) = encode_page(&source, node).unwrap();
+            let (_, stored) = encode_quantized_page(&source, node).unwrap();
+            let decoded = manifest.decode_page(node, stored).unwrap();
+            for (input, output) in raw
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .zip(decoded.vertex_bytes().as_chunks::<12>().0)
+            {
+                if let Some(previous) = shared.insert(*input, *output) {
+                    assert_eq!(previous, *output);
+                    repeated += 1;
+                }
+            }
+            assert_eq!(decoded.index_bytes(), &raw[decoded.vertex_bytes().len()..]);
+        }
+        assert!(repeated > 0);
+
+        let mut bad = vec![0; 24];
+        bad[18..20].copy_from_slice(&3u16.to_le_bytes());
+        let descriptor = PageDescriptor {
+            offset: 0,
+            length: 24,
+            vertices: 3,
+            indices: 3,
+            error: 0.,
+            hash: page_hash(&bad),
+        };
+        assert!(matches!(
+            decode_quantized_payload([0.; 6], [0.; 6], descriptor, bad),
+            Err(Error::Geometry)
+        ));
+    }
+
     #[test]
     fn compressed_payload_rejects_authenticated_overflow_and_trailing_bytes() {
         let bounds = [0.; 6];

@@ -244,3 +244,5 @@ mod tests {
         assert!(universal_rotation([f32::NAN, 0., 0.]).is_err());
     }
 }
+
+pub mod texture_mips;

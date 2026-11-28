@@ -93,7 +93,9 @@ impl PageSource for DiskSource {
             },
             Ok(mut reader) => Loaded {
                 manifest: Some(reader.manifest().clone()),
-                page: reader.read_page(level).map_err(|_| PageFailure::ReadFailed),
+                page: reader
+                    .read_gpu_page(level)
+                    .map_err(|_| PageFailure::ReadFailed),
             },
         }
     }

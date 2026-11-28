@@ -75,12 +75,20 @@ impl AssetReader {
         self.read_page(request.level())
     }
     pub fn read_page(&mut self, level: u32) -> Result<ValidatedPage, PageReadError> {
+        let bytes = self.read_payload(level)?;
+        Ok(self.manifest.decode_page(level, bytes)?)
+    }
+    pub fn read_gpu_page(&mut self, level: u32) -> Result<ValidatedPage, PageReadError> {
+        let bytes = self.read_payload(level)?;
+        Ok(self.manifest.decode_gpu_page(level, bytes)?)
+    }
+    fn read_payload(&mut self, level: u32) -> Result<Vec<u8>, PageReadError> {
         let p = self.manifest.page(level).ok_or(AssetPageError::Format)?;
         // Manifest decode already bounded length to MAX_PAGE_BYTES (1 MiB).
         self.file.seek(SeekFrom::Start(p.offset))?;
         let mut bytes = vec![0; p.length as usize];
         self.file.read_exact(&mut bytes)?;
-        Ok(self.manifest.decode_page(level, bytes)?)
+        Ok(bytes)
     }
 }
 

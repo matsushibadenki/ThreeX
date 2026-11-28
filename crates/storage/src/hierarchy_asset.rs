@@ -68,7 +68,14 @@ pub fn write_hierarchy_asset(
     source: &SimplifiedClusters,
     max_file_bytes: u64,
 ) -> Result<AssetRef, PageReadError> {
-    write_format(path.as_ref(), id, revision, source, max_file_bytes, false)
+    write_format(
+        path.as_ref(),
+        id,
+        revision,
+        source,
+        max_file_bytes,
+        Format::Raw,
+    )
 }
 
 /// Publishes THREEXA3 with individually compressed pages where beneficial.
@@ -79,7 +86,39 @@ pub fn write_compressed_hierarchy_asset(
     source: &SimplifiedClusters,
     max_file_bytes: u64,
 ) -> Result<AssetRef, PageReadError> {
-    write_format(path.as_ref(), id, revision, source, max_file_bytes, true)
+    write_format(
+        path.as_ref(),
+        id,
+        revision,
+        source,
+        max_file_bytes,
+        Format::Compressed,
+    )
+}
+
+/// Publishes a quantized THREEXA4 hierarchy. Callers opt in to position loss.
+pub fn write_quantized_hierarchy_asset(
+    path: impl AsRef<Path>,
+    id: AssetId,
+    revision: u64,
+    source: &SimplifiedClusters,
+    max_file_bytes: u64,
+) -> Result<AssetRef, PageReadError> {
+    write_format(
+        path.as_ref(),
+        id,
+        revision,
+        source,
+        max_file_bytes,
+        Format::Quantized,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Format {
+    Raw,
+    Compressed,
+    Quantized,
 }
 
 fn write_format(
@@ -88,17 +127,17 @@ fn write_format(
     revision: u64,
     source: &SimplifiedClusters,
     max_file_bytes: u64,
-    compress: bool,
+    format: Format,
 ) -> Result<AssetRef, PageReadError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let (manifest, metadata) = if compress {
-        HierarchyManifest::prepare_compressed(id, revision, source)?
-    } else {
-        HierarchyManifest::prepare(id, revision, source)?
-    };
+    let (manifest, metadata) = match format {
+        Format::Raw => HierarchyManifest::prepare(id, revision, source),
+        Format::Compressed => HierarchyManifest::prepare_compressed(id, revision, source),
+        Format::Quantized => HierarchyManifest::prepare_quantized(id, revision, source),
+    }?;
     if manifest.file_len() > max_file_bytes {
         return Err(AssetPageError::Limit.into());
     }
@@ -123,19 +162,23 @@ fn write_format(
         })?;
     file.write_all(&metadata)?;
     for node in 0..manifest.hierarchy().nodes().len() as u32 {
-        let (_, bytes) = encode_page(source, node)?;
-        let bytes = if compress {
-            threex_core::hierarchy_asset::compress_page(bytes)?
-        } else {
-            bytes
-        };
-        if compress {
-            manifest.decode_page(node, bytes.clone())?;
-            file.write_all(&bytes)?;
-        } else {
-            let page = manifest.decode_page(node, bytes)?;
-            file.write_all(page.vertex_bytes())?;
-            file.write_all(page.index_bytes())?;
+        match format {
+            Format::Raw => {
+                let (_, bytes) = encode_page(source, node)?;
+                let page = manifest.decode_page(node, bytes)?;
+                file.write_all(page.vertex_bytes())?;
+                file.write_all(page.index_bytes())?;
+            }
+            Format::Compressed | Format::Quantized => {
+                let bytes = match format {
+                    Format::Quantized => {
+                        threex_core::hierarchy_asset::encode_quantized_page(source, node)?.1
+                    }
+                    _ => threex_core::hierarchy_asset::compress_page(encode_page(source, node)?.1)?,
+                };
+                manifest.decode_page(node, bytes.clone())?;
+                file.write_all(&bytes)?;
+            }
         }
     }
     file.sync_all()?;
@@ -252,26 +295,60 @@ mod tests {
             }],
         };
         let id = AssetId::from_bytes([73; 16]).unwrap();
-        let raw = temp.0.join("grid.a2");
-        let packed = temp.0.join("grid.a3");
-        let a = write_hierarchy_asset(&raw, id, 1, &source, 1024 * 1024).unwrap();
-        let b = write_compressed_hierarchy_asset(&packed, id, 1, &source, 1024 * 1024).unwrap();
-        let mut raw_reader = crate::asset_pages::AssetReader::open(&raw, a).unwrap();
-        let mut packed_reader = crate::asset_pages::AssetReader::open(&packed, b).unwrap();
-        let expected = raw_reader.read_page(0).unwrap();
-        let actual = packed_reader.read_page(0).unwrap();
-        assert_eq!(expected.vertex_bytes(), actual.vertex_bytes());
-        assert_eq!(expected.index_bytes(), actual.index_bytes());
-        let mut samples = [Vec::new(), Vec::new()];
+        let paths = [
+            temp.0.join("grid.a2"),
+            temp.0.join("grid.a3"),
+            temp.0.join("grid.a4"),
+        ];
+        let references = [
+            write_hierarchy_asset(&paths[0], id, 1, &source, 1024 * 1024).unwrap(),
+            write_compressed_hierarchy_asset(&paths[1], id, 1, &source, 1024 * 1024).unwrap(),
+            write_quantized_hierarchy_asset(&paths[2], id, 1, &source, 1024 * 1024).unwrap(),
+        ];
+        let mut readers = std::array::from_fn::<_, 3, _>(|i| {
+            crate::asset_pages::AssetReader::open(&paths[i], references[i]).unwrap()
+        });
+        let expected = readers[0].read_page(0).unwrap();
+        let lossless = readers[1].read_page(0).unwrap();
+        let quantized = readers[2].read_page(0).unwrap();
+        assert_eq!(expected.vertex_bytes(), lossless.vertex_bytes());
+        assert_eq!(expected.index_bytes(), lossless.index_bytes());
+        assert_eq!(expected.index_bytes(), quantized.index_bytes());
+        let max_error = expected
+            .vertex_bytes()
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .zip(quantized.vertex_bytes().as_chunks::<12>().0)
+            .map(|(a, b)| {
+                a.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.as_chunks::<4>().0)
+                    .map(|(a, b)| {
+                        f64::from(f32::from_le_bytes(*a)) - f64::from(f32::from_le_bytes(*b))
+                    })
+                    .fold(0., f64::hypot)
+            })
+            .fold(0., f64::max);
+        let bound = readers[2].manifest().page(0).unwrap().error;
+        assert!(max_error > 0. && max_error <= f64::from(bound));
+        println!(
+            "A4 max vertex error: {max_error:.8}, bound {bound:.8}; expanded bytes A3 {} A4 {}",
+            lossless.byte_len(),
+            quantized.byte_len()
+        );
+        let mut samples: [Vec<f64>; 4] = Default::default();
         for i in 0..120 {
-            let readers = if i % 2 == 0 {
-                [(0, &mut raw_reader), (1, &mut packed_reader)]
-            } else {
-                [(1, &mut packed_reader), (0, &mut raw_reader)]
-            };
-            for (index, reader) in readers {
+            for offset in 0..4 {
+                let index = (i + offset) % 4;
                 let start = std::time::Instant::now();
-                let page = reader.read_page(0).unwrap();
+                let page = if index == 3 {
+                    readers[2].read_gpu_page(0)
+                } else {
+                    readers[index].read_page(0)
+                }
+                .unwrap();
                 std::hint::black_box(page);
                 let elapsed = start.elapsed().as_secs_f64() * 1_000.;
                 if i >= 20 {
@@ -279,8 +356,9 @@ mod tests {
                 }
             }
         }
-        for ((label, path), values) in [("THREEXA2", raw), ("THREEXA3", packed)]
+        for ((label, path), values) in ["THREEXA2", "THREEXA3", "THREEXA4 expanded", "THREEXA4 GPU"]
             .into_iter()
+            .zip([&paths[0], &paths[1], &paths[2], &paths[2]])
             .zip(&mut samples)
         {
             values.sort_by(f64::total_cmp);

@@ -548,3 +548,5 @@ mod assets_tests;
 
 #[cfg(test)]
 mod loader_tests;
+
+pub mod texture_mips;

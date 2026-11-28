@@ -184,7 +184,13 @@ impl SurfaceBackend for Backend {
         let reference = m.reference();
         let registered = self.manifests.insert(reference, m.clone()).is_none();
         let mut changed = false;
-        let result = match self.pool.begin(d, entity, &m, level) {
+        let result = match self.pool.begin_format(
+            d,
+            entity,
+            &m,
+            level,
+            page.as_ref().is_ok_and(|p| p.quantized_grid().is_some()),
+        ) {
             Ok(PageAdmission::Resident(_)) => Ok(()),
             Ok(PageAdmission::Load(r)) => self.pool.complete(d, r, page, |p| p).map(|_| {
                 changed = true;
@@ -523,9 +529,9 @@ fn root_then_detail_automatically_continue_under_one_lease_and_skip_closed_surfa
 }
 
 fn hierarchy_fixture(path: &Path) -> AssetRef {
-    hierarchy_fixture_format(path, false)
+    hierarchy_fixture_format(path, 2)
 }
-fn hierarchy_fixture_format(path: &Path, compressed: bool) -> AssetRef {
+fn hierarchy_fixture_format(path: &Path, version: u8) -> AssetRef {
     use threex_core::{
         cluster_builder::{ClusterBudget, ParentGeometryBudget, SimplifiedClusters},
         simplify::SimplifyBudget,
@@ -571,7 +577,9 @@ fn hierarchy_fixture_format(path: &Path, compressed: bool) -> AssetRef {
     )
     .unwrap();
     let id = AssetId::from_bytes([82; 16]).unwrap();
-    if compressed {
+    if version == 4 {
+        crate::hierarchy_asset::write_quantized_hierarchy_asset(path, id, 1, &source, 1024 * 1024)
+    } else if version == 3 {
         crate::hierarchy_asset::write_compressed_hierarchy_asset(path, id, 1, &source, 1024 * 1024)
     } else {
         crate::hierarchy_asset::write_hierarchy_asset(path, id, 1, &source, 1024 * 1024)
@@ -717,16 +725,25 @@ fn hierarchy_undo_aba_rejects_old_root_then_restart_loads_current_reference() {
 #[test]
 fn hierarchy_page_failure_and_capacity_stop_without_publishing_partial_children() {
     use std::io::{Seek, SeekFrom, Write};
-    for mode in 0..5 {
+    for mode in 0..7 {
         let t = Temp::new();
         let path = t.0.join("hierarchy");
-        let reference = hierarchy_fixture_format(&path, mode >= 3);
+        let reference = hierarchy_fixture_format(
+            &path,
+            if mode >= 5 {
+                4
+            } else if mode >= 3 {
+                3
+            } else {
+                2
+            },
+        );
         let reader = crate::asset_pages::AssetReader::open(&path, reference).unwrap();
         let root_bytes = reader.manifest().page(0).unwrap().decoded_size().unwrap() as u64;
         if mode >= 2 {
             let descriptor = reader
                 .manifest()
-                .page(if mode == 4 { 0 } else { 1 })
+                .page(if matches!(mode, 4 | 6) { 0 } else { 1 })
                 .unwrap();
             if mode >= 3 {
                 assert!(descriptor.length < descriptor.decoded_size().unwrap() as u64);
@@ -758,11 +775,18 @@ fn hierarchy_page_failure_and_capacity_stop_without_publishing_partial_children(
         load(&c, &mut next, target, 1, path, true);
         let stats = idle(&c, &mut next);
         assert_eq!(stats.failed, 1);
-        assert_eq!(stats.completed, if mode == 0 || mode == 4 { 0 } else { 1 });
+        assert_eq!(
+            stats.completed,
+            if mode == 0 || matches!(mode, 4 | 6) {
+                0
+            } else {
+                1
+            }
+        );
         assert_eq!(stats.reserved_payload_bytes, 0);
         assert_eq!(stats.reserved_manifest_bytes, 0);
         assert!(log.lock().unwrap().iter().all(|&lod| lod
-            == if mode == 0 || mode == 4 {
+            == if mode == 0 || matches!(mode, 4 | 6) {
                 Lod::BoundsProxy
             } else {
                 Lod::Root

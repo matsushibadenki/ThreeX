@@ -54,6 +54,7 @@ pub struct AssetManifest {
     file_len: u64,
     pages: Arc<[PageDescriptor]>,
     hierarchy: Option<Arc<crate::lod_hierarchy::LodHierarchy>>,
+    quantized: bool,
 }
 pub fn page_hash(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -100,7 +101,7 @@ impl AssetManifest {
         if header.len() != HEADER_BYTES {
             return Err(AssetPageError::Length);
         }
-        if matches!(&header[..8], b"THREEXA2" | b"THREEXA3") {
+        if matches!(&header[..8], b"THREEXA2" | b"THREEXA3" | b"THREEXA4") {
             return crate::hierarchy_asset::HierarchyManifest::encoded_len(header);
         }
         if &header[..8] != MAGIC {
@@ -121,7 +122,7 @@ impl AssetManifest {
     }
     pub fn decode(bytes: &[u8], expected: AssetRef) -> Result<Self, AssetPageError> {
         let header = bytes.get(..HEADER_BYTES).ok_or(AssetPageError::Length)?;
-        if matches!(&header[..8], b"THREEXA2" | b"THREEXA3") {
+        if matches!(&header[..8], b"THREEXA2" | b"THREEXA3" | b"THREEXA4") {
             let m = crate::hierarchy_asset::HierarchyManifest::decode(bytes, expected)?;
             let pages = (0..m.hierarchy().nodes().len() as u32)
                 .map(|n| m.page(n).unwrap())
@@ -132,6 +133,7 @@ impl AssetManifest {
                 file_len: m.file_len(),
                 pages,
                 hierarchy: Some(Arc::new(m.hierarchy().clone())),
+                quantized: m.is_quantized(),
             });
         }
         let size = Self::encoded_len(header)?;
@@ -190,6 +192,7 @@ impl AssetManifest {
             file_len,
             pages: pages.into(),
             hierarchy: None,
+            quantized: false,
         })
     }
     /// Fixture/importer helper: serializes bounded metadata, not the entire asset file.
@@ -226,13 +229,46 @@ impl AssetManifest {
         Ok((reference, b))
     }
     /// Takes ownership of a single bounded input buffer; no whole-asset copy or expansion.
+    pub fn gpu_page_bytes(&self, level: u32, compact: bool) -> Result<u64, AssetPageError> {
+        let p = self.page(level).ok_or(AssetPageError::Format)?;
+        if compact && self.quantized {
+            Ok(u64::from(p.vertices) * 8 + (u64::from(p.indices) * 2).next_multiple_of(4) + 64)
+        } else {
+            Ok(p.decoded_size()? as u64)
+        }
+    }
+
+    /// GPU-ready A4 vertices use padded u16x4 and indices use u16.
+    pub fn decode_gpu_page(
+        &self,
+        level: u32,
+        bytes: Vec<u8>,
+    ) -> Result<ValidatedPage, AssetPageError> {
+        if !self.quantized {
+            return self.decode_page(level, bytes);
+        }
+        let p = self.page(level).ok_or(AssetPageError::Format)?;
+        let bounds = self.hierarchy.as_ref().unwrap().nodes()[level as usize].bounds;
+        let bytes = crate::hierarchy_asset::decode_gpu_payload(self.bounds, bounds, p, bytes)?;
+        Ok(ValidatedPage {
+            reference: self.reference,
+            level,
+            bytes: bytes.into_boxed_slice(),
+            vertices: p.vertices,
+            indices: p.indices,
+            grid: Some((self.bounds, bounds)),
+        })
+    }
+
     pub fn decode_page(&self, level: u32, bytes: Vec<u8>) -> Result<ValidatedPage, AssetPageError> {
         let p = self.page(level).ok_or(AssetPageError::Format)?;
         let bounds = self
             .hierarchy
             .as_ref()
             .map_or(self.bounds, |h| h.nodes()[level as usize].bounds);
-        let bytes = if self.is_hierarchical() {
+        let bytes = if self.quantized {
+            crate::hierarchy_asset::decode_quantized_payload(self.bounds, bounds, p, bytes)?
+        } else if self.is_hierarchical() {
             crate::hierarchy_asset::decode_payload(bounds, p, bytes)?
         } else {
             validate_payload(bounds, p, &bytes)?;
@@ -244,6 +280,7 @@ impl AssetManifest {
             bytes: bytes.into_boxed_slice(),
             vertices: p.vertices,
             indices: p.indices,
+            grid: None,
         })
     }
 }
@@ -288,6 +325,7 @@ pub struct ValidatedPage {
     bytes: Box<[u8]>,
     vertices: u32,
     indices: u32,
+    grid: Option<([f32; 6], [f32; 6])>,
 }
 impl ValidatedPage {
     pub fn reference(&self) -> AssetRef {
@@ -295,6 +333,21 @@ impl ValidatedPage {
     }
     pub fn level(&self) -> u32 {
         self.level
+    }
+    pub fn quantized_grid(&self) -> Option<([f32; 6], [f32; 6])> {
+        self.grid
+    }
+    pub fn gpu_bytes(&self) -> u64 {
+        if self.grid.is_some() {
+            self.vertex_bytes().len() as u64
+                + (self.index_bytes().len() as u64).next_multiple_of(4)
+                + 64
+        } else {
+            self.byte_len()
+        }
+    }
+    fn vertex_end(&self) -> usize {
+        self.vertices as usize * if self.grid.is_some() { 8 } else { 12 }
     }
     pub fn byte_len(&self) -> u64 {
         self.bytes.len() as u64
@@ -306,10 +359,10 @@ impl ValidatedPage {
         self.indices
     }
     pub fn vertex_bytes(&self) -> &[u8] {
-        &self.bytes[..self.vertices as usize * 12]
+        &self.bytes[..self.vertex_end()]
     }
     pub fn index_bytes(&self) -> &[u8] {
-        &self.bytes[self.vertices as usize * 12..]
+        &self.bytes[self.vertex_end()..]
     }
 }
 

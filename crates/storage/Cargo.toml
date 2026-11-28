@@ -11,3 +11,7 @@ group = []
 protocol_group = []
 worker_prefix = []
 bare_prefix = []
+
+[dev-dependencies]
+wgpu.workspace = true
+pollster = "0.4"

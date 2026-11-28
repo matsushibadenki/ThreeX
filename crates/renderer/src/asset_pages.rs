@@ -137,6 +137,17 @@ impl<T> PagePool<T> {
         manifest: &AssetManifest,
         level: u32,
     ) -> Result<PageAdmission, PageFailure> {
+        self.begin_format(document, entity, manifest, level, false)
+    }
+
+    pub fn begin_format(
+        &mut self,
+        document: &Document,
+        entity: u32,
+        manifest: &AssetManifest,
+        level: u32,
+        compact: bool,
+    ) -> Result<PageAdmission, PageFailure> {
         let id = document
             .document_id()
             .ok_or(PageFailure::MissingReference)?;
@@ -160,7 +171,9 @@ impl<T> PagePool<T> {
         if guard.reference() != manifest.reference() {
             return Err(PageFailure::Stale);
         }
-        let descriptor = manifest.page(level).ok_or(PageFailure::InvalidPage)?;
+        let decoded_bytes = manifest
+            .gpu_page_bytes(level, compact)
+            .map_err(|_| PageFailure::InvalidPage)?;
         self.document = Some(id);
         let key = (manifest.reference(), level);
         if let Some(r) = self.ready.get(&key) {
@@ -176,9 +189,6 @@ impl<T> PagePool<T> {
         {
             return Ok(PageAdmission::Load(p.request));
         }
-        let decoded_bytes = descriptor
-            .decoded_size()
-            .map_err(|_| PageFailure::InvalidPage)? as u64;
         if decoded_bytes > self.max_bytes.saturating_sub(self.used) {
             return Err(PageFailure::Capacity);
         }
@@ -221,7 +231,7 @@ impl<T> PagePool<T> {
             }
             if page.reference() != request.reference
                 || page.level() != request.level
-                || page.byte_len() != p.bytes
+                || page.gpu_bytes() != p.bytes
             {
                 return Err(PageFailure::InvalidPage);
             }
@@ -1107,9 +1117,15 @@ pub(crate) mod hierarchy_tests {
         simplify::SimplifyBudget,
     };
     pub(crate) fn fixture() -> (AssetManifest, Vec<Vec<u8>>) {
-        fixture_with_leaf_size(2)
+        fixture_format(2, false)
     }
     pub(crate) fn fixture_with_leaf_size(leaf_triangles: usize) -> (AssetManifest, Vec<Vec<u8>>) {
+        fixture_format(leaf_triangles, false)
+    }
+    pub(crate) fn fixture_format(
+        leaf_triangles: usize,
+        quantized: bool,
+    ) -> (AssetManifest, Vec<Vec<u8>>) {
         let v = [
             [0., 0., 1.],
             [0., 0., -1.],
@@ -1150,13 +1166,27 @@ pub(crate) mod hierarchy_tests {
             },
         )
         .unwrap();
-        let (m, bytes) =
-            HierarchyManifest::prepare(AssetId::from_bytes([81; 16]).unwrap(), 1, &source).unwrap();
+        let id = AssetId::from_bytes([81; 16]).unwrap();
+        let (m, bytes) = if quantized {
+            HierarchyManifest::prepare_quantized(id, 1, &source)
+        } else {
+            HierarchyManifest::prepare(id, 1, &source)
+        }
+        .unwrap();
+        let payload = (0..source.hierarchy.nodes().len() as u32)
+            .map(|n| {
+                if quantized {
+                    threex_core::hierarchy_asset::encode_quantized_page(&source, n)
+                        .unwrap()
+                        .1
+                } else {
+                    encode_page(&source, n).unwrap().1
+                }
+            })
+            .collect();
         (
             AssetManifest::decode(&bytes, m.reference()).unwrap(),
-            (0..source.hierarchy.nodes().len() as u32)
-                .map(|n| encode_page(&source, n).unwrap().1)
-                .collect(),
+            payload,
         )
     }
     #[test]

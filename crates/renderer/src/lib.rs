@@ -15,6 +15,8 @@ mod gather;
 pub mod geometry;
 mod gpu_timing;
 mod hiz;
+#[cfg(test)]
+mod quantized_tests;
 pub use gpu_timing::{FEATURES as GPU_TIMING_FEATURES, GpuFrameTiming};
 pub mod mesh_resources;
 pub mod resource_handles;
@@ -28,6 +30,7 @@ struct MeshBuffers {
     indices: wgpu::Buffer,
     count: u32,
     format: wgpu::IndexFormat,
+    quantized: Option<wgpu::BindGroup>,
 }
 impl MeshBuffers {
     fn new(device: &wgpu::Device, data: geometry::MeshData) -> Self {
@@ -55,6 +58,7 @@ impl MeshBuffers {
             vertices,
             indices,
             count: data.indices.len() as u32,
+            quantized: None,
             format: if small {
                 wgpu::IndexFormat::Uint16
             } else {
@@ -71,10 +75,15 @@ use threex_core::{
 };
 use wgpu::util::DeviceExt;
 
+pub mod textured_scene;
+
 pub struct Renderer {
+    format: wgpu::TextureFormat,
+    textured: Option<textured_scene::TexturedScene>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    quantized: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     geometries: [MeshBuffers; 3],
     custom: MeshCache<MeshBuffers>,
     asset_pages: PagePool<MeshBuffers>,
@@ -161,7 +170,44 @@ impl Renderer {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:None,layout:Some(&pl),vertex:wgpu::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[wgpu::VertexBufferLayout{array_stride:12,step_mode:wgpu::VertexStepMode::Vertex,attributes:&wgpu::vertex_attr_array![0=>Float32x3]},wgpu::VertexBufferLayout{array_stride:80,step_mode:wgpu::VertexStepMode::Instance,attributes:&wgpu::vertex_attr_array![1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32x4]}]},fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),primitive:wgpu::PrimitiveState::default(),depth_stencil:Some(wgpu::DepthStencilState{format:wgpu::TextureFormat::Depth32Float,depth_write_enabled:true,depth_compare:wgpu::CompareFunction::Less,stencil:Default::default(),bias:Default::default()}),multisample:Default::default(),multiview:None,cache:None});
+        let make_pipeline = |layout: &wgpu::PipelineLayout,
+                             entry: &str,
+                             stride,
+                             attributes: &[wgpu::VertexAttribute]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:None,layout:Some(layout),vertex:wgpu::VertexState{module:&shader,entry_point:Some(entry),compilation_options:Default::default(),buffers:&[wgpu::VertexBufferLayout{array_stride:stride,step_mode:wgpu::VertexStepMode::Vertex,attributes},wgpu::VertexBufferLayout{array_stride:80,step_mode:wgpu::VertexStepMode::Instance,attributes:&wgpu::vertex_attr_array![1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32x4]}]},fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),primitive:wgpu::PrimitiveState::default(),depth_stencil:Some(wgpu::DepthStencilState{format:wgpu::TextureFormat::Depth32Float,depth_write_enabled:true,depth_compare:wgpu::CompareFunction::Less,stencil:Default::default(),bias:Default::default()}),multisample:Default::default(),multiview:None,cache:None})
+        };
+        let pipeline = make_pipeline(&pl, "vs", 12, &wgpu::vertex_attr_array![0=>Float32x3]);
+        let limits = device.limits();
+        let quantized = (limits.max_bind_groups >= 2
+            && limits.max_uniform_buffers_per_shader_stage >= 2)
+            .then(|| {
+                let quantized_layout =
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("quantized asset grid"),
+                        entries: &[wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        }],
+                    });
+                let quantized_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[&layout, &quantized_layout],
+                    push_constant_ranges: &[],
+                });
+                let pipeline = make_pipeline(
+                    &quantized_pl,
+                    "vs_quantized",
+                    8,
+                    &wgpu::vertex_attr_array![0=>Uint16x4],
+                );
+                (pipeline, quantized_layout)
+            });
         let gather = gather::Gather::new(&device);
         let frustum = frustum::Frustum::new(&device);
         let hiz = frustum.as_ref().and_then(|_| hiz::HiZ::new(&device));
@@ -191,9 +237,12 @@ impl Renderer {
             })
         });
         Self {
+            format,
+            textured: None,
             device,
             queue,
             pipeline,
+            quantized,
             geometries,
             custom: Default::default(),
             asset_pages: PagePool::new(64 * 1024 * 1024, 128),
@@ -289,6 +338,17 @@ impl Renderer {
         manifest: AssetManifest,
         level: u32,
     ) -> Result<PageAdmission, PageFailure> {
+        self.request_asset_page_format(document, entity, manifest, level, false)
+    }
+
+    pub fn request_asset_page_format(
+        &mut self,
+        document: &Document,
+        entity: u32,
+        manifest: AssetManifest,
+        level: u32,
+        compact: bool,
+    ) -> Result<PageAdmission, PageFailure> {
         let id = document
             .document_id()
             .ok_or(PageFailure::MissingReference)?;
@@ -322,7 +382,8 @@ impl Renderer {
             self.asset_document = Some(id);
             self.asset_views_dirty = true;
         }
-        self.asset_pages.begin(document, entity, &manifest, level)
+        self.asset_pages
+            .begin_format(document, entity, &manifest, level, compact)
     }
     pub fn complete_asset_page(
         &mut self,
@@ -333,29 +394,62 @@ impl Renderer {
         let limit = self.device.limits().max_buffer_size;
         // Pre-validation page cap is 1 MiB; also observe device-specific limits at upload time.
         let result = result.and_then(|p| {
-            if p.vertex_bytes().len() as u64 > limit || p.index_bytes().len() as u64 > limit {
+            if (p.quantized_grid().is_some() && self.quantized.is_none())
+                || p.vertex_bytes().len() as u64 > limit
+                || p.index_bytes().len() as u64 > limit
+            {
                 return Err(PageFailure::Capacity);
             }
             Ok(p)
         });
         self.asset_pages
-            .complete(document, request, result, |page| MeshBuffers {
-                vertices: self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("asset vertices"),
-                        contents: page.vertex_bytes(),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-                indices: self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("asset indices"),
-                        contents: page.index_bytes(),
-                        usage: wgpu::BufferUsages::INDEX,
-                    }),
-                count: page.indices(),
-                format: wgpu::IndexFormat::Uint32,
+            .complete(document, request, result, |page| {
+                let quantized = page.quantized_grid().map(|(grid, bounds)| {
+                    let lanes = [
+                        [grid[0], grid[1], grid[2], 0.],
+                        [grid[3], grid[4], grid[5], 0.],
+                        [bounds[0], bounds[1], bounds[2], 0.],
+                        [bounds[3], bounds[4], bounds[5], 0.],
+                    ];
+                    let uniform =
+                        self.device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("page quantization grid"),
+                                contents: bytemuck::cast_slice(&lanes),
+                                usage: wgpu::BufferUsages::UNIFORM,
+                            });
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &self.quantized.as_ref().unwrap().1,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        }],
+                    })
+                });
+                MeshBuffers {
+                    vertices: self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("asset vertices"),
+                            contents: page.vertex_bytes(),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        }),
+                    indices: self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("asset indices"),
+                            contents: page.index_bytes(),
+                            usage: wgpu::BufferUsages::INDEX,
+                        }),
+                    count: page.indices(),
+                    format: if quantized.is_some() {
+                        wgpu::IndexFormat::Uint16
+                    } else {
+                        wgpu::IndexFormat::Uint32
+                    },
+                    quantized,
+                }
             })
     }
     pub fn set_hierarchy_cut_budget(
@@ -426,6 +520,17 @@ impl Renderer {
             hiz.invalidate();
         }
         self.hiz_enabled
+    }
+
+    fn bind_asset_mesh(&self, pass: &mut wgpu::RenderPass<'_>, mesh: &MeshBuffers) {
+        if let Some(grid) = &mesh.quantized {
+            pass.set_pipeline(&self.quantized.as_ref().unwrap().0);
+            pass.set_bind_group(1, grid, &[]);
+        } else {
+            pass.set_pipeline(&self.pipeline);
+        }
+        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+        pass.set_index_buffer(mesh.indices.slice(..), mesh.format);
     }
 
     fn primitive_mesh(&self, spec: threex_core::GeometrySpec) -> &MeshBuffers {
@@ -520,6 +625,17 @@ impl Renderer {
         self.gpu_timing.as_mut()?.take(&self.device, &self.queue)
     }
 
+    /// Enables the optional UV mesh layer in the same color and depth pass.
+    pub fn textured_scene(&mut self) -> &mut textured_scene::TexturedScene {
+        self.textured.get_or_insert_with(|| {
+            textured_scene::TexturedScene::new(
+                &self.device,
+                self.format,
+                &self.pipeline.get_bind_group_layout(0),
+            )
+        })
+    }
+
     pub fn render(
         &mut self,
         scene: &Scene,
@@ -530,6 +646,9 @@ impl Renderer {
     ) {
         if width == 0 || height == 0 {
             return;
+        }
+        if let Some(layer) = &mut self.textured {
+            layer.prepare(&self.device, vp, width, height);
         }
         let storage = if self.gather.is_some() || self.frustum.is_some() {
             wgpu::BufferUsages::STORAGE
@@ -933,7 +1052,13 @@ impl Renderer {
             }
             asset_commands.push((draw.reference, draw.range.clone(), selected.handle, None));
         }
-        let hiz_allowed = collect_depth_key && !depth_key_overflow;
+        // The asset depth key does not include independently registered UV meshes.
+        let hiz_allowed = collect_depth_key
+            && !depth_key_overflow
+            && !self
+                .textured
+                .as_ref()
+                .is_some_and(textured_scene::TexturedScene::has_meshes);
         let viewport = [width, height];
         let stamp = scene.stamp();
         let mut hiz_unchanged = false;
@@ -1096,8 +1221,7 @@ impl Renderer {
                         .page
                         .and_then(|h| self.asset_pages.get(h))
                         .unwrap_or(&self.asset_manifests[&draw.reference].1);
-                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    pass.set_index_buffer(mesh.indices.slice(..), mesh.format);
+                    self.bind_asset_mesh(&mut pass, mesh);
                     pass.draw_indexed_indirect(args, i as u64 * frustum::ARG_BYTES);
                 }
             }
@@ -1108,13 +1232,15 @@ impl Renderer {
                 let mesh = page
                     .and_then(|h| self.asset_pages.get(h))
                     .unwrap_or(&self.asset_manifests[&reference].1);
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), mesh.format);
+                self.bind_asset_mesh(&mut pass, mesh);
                 if let Some(offset) = indirect_offset {
                     pass.draw_indexed_indirect(cluster_args.as_ref().unwrap(), offset);
                 } else {
                     pass.draw_indexed(0..mesh.count, 0, range);
                 }
+            }
+            if let Some(layer) = &self.textured {
+                layer.draw(&mut pass, &self.bind);
             }
             self.hierarchy_last_visits = self.hierarchy_view_visits - remaining_visits;
             self.view_draw_stats = allowance.stats();
@@ -1584,3 +1710,5 @@ mod tests {
         });
     }
 }
+
+pub mod texture_mips;

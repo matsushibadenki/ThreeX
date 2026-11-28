@@ -3556,8 +3556,10 @@ dependencies = [
 name = "threex-storage"
 version = "0.1.0"
 dependencies = [
+ "pollster",
  "threex-core",
  "threex-renderer",
+ "wgpu",
 ]
 
 [[package]]

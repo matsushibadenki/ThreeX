@@ -92,3 +92,83 @@ indices match byte for byte.
 ```sh
 cargo test --release -p threex-storage compressed_grid_read_comparison -- --ignored --nocapture
 ```
+
+### THREEXA4 quantized pages
+
+🟢 [Done] The opt-in `write_quantized_hierarchy_asset` writer uses the asset
+root AABB as a shared local grid. Each axis uses a little-endian 16-bit code.
+Shared vertices decode to identical coordinates across pages. The writer
+expands node bounds to include rounded endpoints and adds a conservative
+Euclidean position-error allowance to the hierarchy errors. Very small
+features can collapse under lossy quantization. The background builder
+continues to emit lossless THREEXA3 by default.
+
+Each page contains 6 bytes per vertex followed by 2 bytes per page-local
+index, with at most 65,536 addressable vertices. This intermediate format
+is optionally DEFLATE-compressed. Stored length equal to the intermediate
+size means raw data. The reader authenticates stored bytes, enforces the
+intermediate and existing 1 MiB geometry limits, expands to float32
+positions and uint32 indices and validates node bounds and index values.
+THREEXA1 through THREEXA3 retain their existing read paths. Corrupt child
+and root pages retain parent LOD and proxy coverage respectively.
+
+日本語：境界頂点を揃えるためアセット内共通の格子を使い、頂点・ページ内索引を16 bit化する。
+GPUへ渡す展開後の形式は従来と同じ。简体中文：同一资产共享量化网格，保证共享顶点一致。
+页面索引为16位，展开后继续采用现有GPU格式。
+
+Same 128 × 128 grid, release build, 100 warm-cache reads per format.
+Measured max vertex displacement was **0.00135949 asset units** for A4.
+Its declared conservative bound was **0.00139171 asset units**. The
+expanded index sequence matched the original exactly.
+
+| Format | File bytes | Geometry immediately after DEFLATE | Expanded GPU payload | Read median | Read p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A2 raw | 583,864 | 583,704 B | 583,704 B | 1.053 ms | 1.092 ms |
+| A3 lossless | 139,368 | 583,704 B | 583,704 B | 1.003 ms | 1.050 ms |
+| A4 quantized | 159,618 | 291,852 B | 583,704 B | 0.898 ms | 0.939 ms |
+
+On this grid A4 saved 72.7% versus raw and grew 14.5% versus A3.
+The read median includes seek/read, hash, DEFLATE, reconstruction and
+geometry validation. Reproduce with `compressed_grid_read_comparison`
+as documented above.
+
+### THREEXA4 GPU-ready pages
+
+🟢 [Done] Native asset loading validates and keeps A4 geometry in its quantized
+representation. GPU vertex fetch uses an 8-byte `Uint16x4` stride with a padding
+lane. Draws read `Uint16` indices. The vertex shader reconstructs positions
+from the shared grid and clamps rounding to validated node bounds. Each
+page carries a 64-byte uniform, and the index allocation is rounded to four
+bytes. Page pool and shared surface budgets charge this GPU allocation.
+The expanded reader remains available for CPU callers and A1–A3 retain
+their existing float-position path. Compact upload outside GPU limits follows
+the existing parent/proxy fallback.
+
+日本語：A4は量子化頂点と16 bit索引をGPUに渡し、頂点シェーダーで座標を復元する。
+共有予算にはGPUバッファのpaddingとページごとのuniformを含める。
+简体中文：A4将量化顶点和16位索引直接交给GPU，顶点着色器还原位置，预算包含对齐与页参数。
+
+Apple M4 Metal pixel tests compare the compact A4 path, the expanded A4 path
+and A2 on the same hierarchy. All pixels match for this fixture. Corrupt
+child and root pages are rendered using the parent and proxy respectively.
+
+| Same A4 grid | CPU expansion | GPU reconstruction |
+| --- | ---: | ---: |
+| GPU page buffers including grid uniform | 583,704 B | 324,684 B |
+| Warm-cache load median | 0.897 ms | 0.851 ms |
+| Warm-cache load p95 | 0.916 ms | 0.876 ms |
+| Metal draw median | 0.086 ms | 0.086 ms |
+| Metal draw p95 | 0.105 ms | 0.092 ms |
+
+The grid has 16,384 vertices and 32,258 triangles. The read measurement
+rotates input order and includes read, validation and processing into upload
+bytes. The 64 × 64 offscreen Metal draw comparison uses GPU timestamps and
+60 warmed frames per mode, alternating mode order. GPU page bytes cover
+buffers, including uniforms and alignment. Driver allocation overhead and
+descriptor memory are separate.
+
+```sh
+cargo test --release -p threex-renderer hardware_quantized_residency_and_draw_comparison -- --ignored --nocapture
+cargo test --release -p threex-storage compressed_grid_read_comparison -- --ignored --nocapture
+cargo test -p threex-renderer hardware_quantized_asset_pixels_and_corrupt_fallback -- --ignored
+```
