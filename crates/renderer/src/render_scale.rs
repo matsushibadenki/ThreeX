@@ -3,6 +3,7 @@ use crate::gpu_timing::GpuTiming;
 
 pub(crate) struct RenderScale {
     pipeline: wgpu::RenderPipeline,
+    sampler: Option<wgpu::Sampler>,
     image: Option<ScaledImage>,
 }
 
@@ -14,18 +15,36 @@ struct ScaledImage {
 
 impl RenderScale {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scaled color source"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
+        let filterable = format.sample_type(None, Some(device.features()))
+            == Some(wgpu::TextureSampleType::Float { filterable: true });
+        let sampler = filterable.then(|| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            })
+        });
+        let mut entries = vec![wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            count: None,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+        }];
+        if filterable {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 1,
                 count: None,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-            }],
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            });
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scaled color source"),
+            entries: &entries,
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("render_scale.wgsl"));
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -45,7 +64,7 @@ impl RenderScale {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs"),
+                entry_point: Some(if filterable { "fs_filtered" } else { "fs" }),
                 compilation_options: Default::default(),
                 targets: &[Some(format.into())],
             }),
@@ -57,6 +76,7 @@ impl RenderScale {
         });
         Self {
             pipeline,
+            sampler,
             image: None,
         }
     }
@@ -85,13 +105,20 @@ impl RenderScale {
                     view_formats: &[],
                 })
                 .create_view(&Default::default());
+            let mut entries = vec![wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }];
+            if let Some(sampler) = &self.sampler {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                });
+            }
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                }],
+                entries: &entries,
             });
             self.image = Some(ScaledImage { size, view, bind });
         }

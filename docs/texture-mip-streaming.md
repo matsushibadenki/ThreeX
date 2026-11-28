@@ -100,12 +100,52 @@ cargo test --offline -p threex-renderer hardware_partial_texture_edit_preserves_
 
 ## GPU時間による品質制御 / Adaptive quality / 自适应质量
 
-ネイティブではtimestamp対応デバイスで、カリング・描画・Hi-Z構築のGPU時間合計に16.67 msの目標を設定する。直近5サンプルの中央値が目標の110%を5回連続で超えると1段下げ、80%を8回連続で下回ると1段戻す。切り替え後は4サンプルの猶予を設ける。LODの許容画面誤差は元の設定の1〜3.375倍、mip読み込み上限は元の設定の1〜1/8。粗いmipとgeometryの親LOD／proxyは既存の描画経路で維持する。コントローラは描画時に結果を非同期に取り込み、アイドル時の追加描画を要求しない。
+ネイティブではtimestamp対応デバイスで、カリング・描画・Hi-Z構築のGPU時間合計に16.67 msの目標を設定する。直近5サンプルの中央値が目標の110%を5回連続で超えると1段下げ、80%を8回連続で下回ると1段戻す。切り替え後は4サンプルの猶予を設け、ネイティブウインドウではさらに400 msの最短変更間隔を適用する。LODの許容画面誤差は元の設定の1〜3.375倍、mip読み込み上限は元の設定の1〜1/8。粗いmipとgeometryの親LOD／proxyは既存の描画経路で維持する。コントローラは描画時に結果を非同期に取り込み、アイドル時の追加描画を要求しない。
 
-On supported devices the native renderer uses a 16.67 ms GPU-work target and four quality steps. It takes the median of the last five samples, requires sustained overload or headroom, and applies a cooldown after each change. Each step adjusts the screen-space LOD error and per-frame mip read allowance. Timestamp-unavailable devices retain their base policies. Presentation latency and CPU/I/O time are outside this measurement.
+On supported devices the native renderer uses a 16.67 ms GPU-work target and four quality steps. It takes the median of the last five samples, requires sustained overload or headroom, and applies a cooldown after each change. Native windows also enforce a 400 ms minimum interval. Each step adjusts the screen-space LOD error and per-frame mip read allowance. Timestamp-unavailable devices retain their base policies. Presentation latency and CPU/I/O time are outside this measurement.
 
-支持 GPU 时间戳的原生渲染器以 16.67 ms 为目标，采用四档质量。控制器使用最近五个样本的中位数，在持续超负荷或有余量时才切换，并在切换后等待四个样本。各档调整屏幕空间 LOD 误差与每帧 mip 读取预算，继续保留粗层回退。不支持时间戳时沿用基础设置。
+支持 GPU 时间戳的原生渲染器以 16.67 ms 为目标，采用四档质量。控制器使用最近五个样本的中位数，在持续超负荷或有余量时才切换，并在切换后等待四个样本，原生窗口的两次变更间至少间隔 400 ms。各档调整屏幕空间 LOD 误差与每帧 mip 读取预算，继续保留粗层回退。不支持时间戳时沿用基础设置。
 
 ```sh
 cargo test --offline -p threex-renderer hardware_adaptive_quality_responds_to_sustained_gpu_load -- --ignored --nocapture
 ```
+
+### 描画解像度とgeometry先読み / Render scale and prefetch / 渲染分辨率与预取
+
+同じ4段階で内部解像度をウインドウの100%、87.5%、75%、50%に切り替える。カリング・LOD・mip選択・深度ピラミッドは内部寸法を使用し、縮小時は最終色をウインドウ寸法へバイリニア補間する。補間パスの時間は描画時間に含む。対応フォーマットではGPUの線形サンプラーを使い、非対応フォーマットではシェーダー内で補間する。
+
+geometryの詳細先読みは段階に合わせて要求数・訪問数・バイト枠を1、1/2、1/4、1/8倍にする。共有バッチではルート要求を元の予算で受け付け、詳細計画の時点で現在の段階を反映する。親LODを置き換えるための子ページは引き続きグループ単位で要求する。すでに計画した要求と常駐ページは通常の配送・退避規則に従う。
+
+The same quality steps choose internal resolutions of 100%, 87.5%, 75%, or 50%, with bilinear presentation at the original output size. The upscale pass is included in GPU drawing time. Optional geometry prefetch scales requests, traversal visits, and bytes while retaining the original shared allowance for root bootstrap. Detail planning keeps sibling groups intact.
+
+同一质量档位将内部渲染分辨率设为 100%、87.5%、75% 或 50%，再使用双线性插值输出至原尺寸。GPU 绘制时间包含放大阶段。几何预取限制请求数、访问数及字节数，根页面继续使用原始预算，子节点仍按组请求。
+
+```sh
+cargo test --offline -p threex-renderer hardware_adaptive_quality_responds_to_sustained_gpu_load -- --ignored --nocapture
+cargo test --offline -p threex-storage adaptive_prefetch_preserves_roots_and_resumes_detail
+```
+
+### 独立ウインドウ計測 / Native window comparison / 原生窗口对比
+
+計測用アプリは独立したTauri `WebviewWindow`を2つ使う。両方で同じMetal描画負荷を用い、LOD・mip・先読みを同じ最低段階に揃えて内部解像度だけを比較する。各試行は2秒のウォームアップ後に4秒間計測し、無効→有効→有効→無効の順で片方ずつ描画する。GPU timestampは補間パスを含むGPU作業時間を計測する。GPU利用率や表示待ち時間は計測範囲外。
+
+続いて有効側で60秒間、5秒ごとの高負荷と軽負荷を交互に試し、8フレームごとに短い逆方向の負荷を加える。目標時間は軽負荷・高負荷の実測中央値から設定する。両ウインドウの描画中に、詳細geometryの失敗後もルートが常駐して三角形が提出され、粗いmipがバインドされることを確認する。
+
+The native comparison uses two independent Tauri windows and changes only render scale in the fixed-tier trials. The 60-second stress run uses a calibrated target and alternating sustained load with short pulses. GPU time includes the upscale pass. Fallback validation checks the root mesh submission and the mip bound for the frame.
+
+测试使用两个独立的 Tauri 窗口，在固定质量档仅切换渲染分辨率。60 秒负载测试使用实测目标时间，交替施加持续负载与短脉冲。GPU 时间包含放大阶段，并检查根几何体提交及粗层 mip 的绑定。
+
+```sh
+cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_adaptive_quality
+```
+
+Apple M4 / Metal、各ウインドウの出力880×620。各条件2試行の範囲。
+
+| 動的解像度 / Dynamic resolution | 内部解像度 / Internal size | GPU時間の中央値 / Median | p95 |
+| --- | ---: | ---: | ---: |
+| 無効 / Off | 880×620 | 0.254–0.255 ms | 0.261–0.263 ms |
+| 有効 / On | 440×310 | 0.200–0.205 ms | 0.225 ms |
+
+この固定負荷ではGPU時間の中央値が約19〜22%短縮された。設定した最低画質段階における2試行の比較であり、解像度調整による効果はシーンの負荷内訳に依存する。
+
+60.0秒の負荷変動試験では6,541フレーム、12区間、品質変更46回。最短変更間隔は467.2 ms、計測用のGPU時間目標は0.189 msだった。高負荷で段階を下げ、軽負荷で回復した。いくつかの区間では追加の段階変更が残った。ルートLODの描画提出と粗いmipのバインドを確認した。試験時間は `THREEX_STRESS_SECONDS` で延長できる。

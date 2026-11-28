@@ -120,6 +120,7 @@ pub struct Renderer {
     latest_gpu_timing: Option<GpuFrameTiming>,
     adaptive_quality: Option<adaptive_quality::AdaptiveQuality>,
     render_scale: Option<render_scale::RenderScale>,
+    dynamic_resolution: bool,
     cluster_lod: Option<cluster_lod::ClusterLod>,
     gather_plans: gather::PlanCache,
     instances: wgpu::Buffer,
@@ -284,6 +285,7 @@ impl Renderer {
             latest_gpu_timing: None,
             adaptive_quality: None,
             render_scale: None,
+            dynamic_resolution: true,
             cluster_lod,
             gather_plans: Default::default(),
             instances,
@@ -642,13 +644,38 @@ impl Renderer {
     /// Targets measured GPU render work. None disables the controller and restores base settings.
     /// Returns false when disabled or when the device cannot provide timestamp samples.
     pub fn set_adaptive_quality(&mut self, target: Option<std::time::Duration>) -> bool {
+        self.configure_adaptive_quality(target, std::time::Duration::ZERO)
+    }
+
+    fn configure_adaptive_quality(
+        &mut self,
+        target: Option<std::time::Duration>,
+        min_interval: std::time::Duration,
+    ) -> bool {
         self.adaptive_quality = target
             .filter(|target| !target.is_zero() && self.ensure_gpu_timing())
-            .map(adaptive_quality::AdaptiveQuality::new);
+            .map(|target| adaptive_quality::AdaptiveQuality::new(target, min_interval));
         if self.adaptive_quality.is_none() && !self.gpu_timing_requested {
             self.gpu_timing = None;
         }
         self.adaptive_quality.is_some()
+    }
+
+    /// Enable the learned recovery gate. Disabling it restores the fixed-threshold policy.
+    pub fn set_adaptive_quality_prediction(&mut self, enabled: bool) {
+        if let Some(quality) = &mut self.adaptive_quality {
+            quality.set_prediction(enabled);
+        }
+    }
+
+    /// Toggle resolution scaling independently of the adaptive LOD and streaming limits.
+    pub fn set_dynamic_resolution(&mut self, enabled: bool) {
+        self.dynamic_resolution = enabled;
+    }
+
+    /// Color and depth dimensions used by the last rendered frame.
+    pub fn rendered_size(&self) -> (u32, u32) {
+        self.size
     }
 
     fn quality_step(&self) -> adaptive_quality::QualityStep {
@@ -715,7 +742,11 @@ impl Renderer {
             self.poll_gpu_timing();
         }
         let quality = self.quality_step();
-        let [draw_width, draw_height] = quality.render_size(width, height);
+        let [draw_width, draw_height] = if self.dynamic_resolution {
+            quality.render_size(width, height)
+        } else {
+            [width, height]
+        };
         let scaled = [draw_width, draw_height] != [width, height];
         let scaled_view = if scaled {
             Some(

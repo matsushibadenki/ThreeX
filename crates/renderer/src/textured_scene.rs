@@ -268,6 +268,12 @@ impl TexturedScene {
         self.meshes.remove(&mesh);
     }
 
+    /// The mip bound for the most recent frame.
+    pub fn drawn_mip(&self, texture: u64) -> Option<usize> {
+        let material = self.materials.get(&texture)?;
+        material.bind.as_ref().map(|_| material.bound_level)
+    }
+
     pub fn resident_bytes(&self) -> u64 {
         self.materials
             .values()

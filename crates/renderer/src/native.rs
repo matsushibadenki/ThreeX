@@ -565,7 +565,20 @@ pub struct WgpuSurface {
     lost: Arc<AtomicBool>,
     fault: Arc<AtomicU8>,
 }
+const QUALITY_STEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
+
 impl WgpuSurface {
+    /// Configure adaptive quality with a minimum step interval for presented frames.
+    pub fn set_adaptive_quality(&mut self, target: Option<std::time::Duration>) -> bool {
+        self.renderer
+            .configure_adaptive_quality(target, QUALITY_STEP_INTERVAL)
+    }
+
+    /// Trusted Rust configuration and diagnostics for this surface's renderer.
+    pub fn renderer_mut(&mut self) -> &mut Renderer {
+        &mut self.renderer
+    }
+
     pub fn set_gpu_timing(&mut self, enabled: bool) -> bool {
         self.renderer.set_gpu_timing(enabled)
     }
@@ -640,7 +653,10 @@ impl WgpuSurface {
             );
         }));
         let mut renderer = Renderer::new(device, queue, format);
-        renderer.set_adaptive_quality(Some(std::time::Duration::from_nanos(16_666_667)));
+        renderer.configure_adaptive_quality(
+            Some(std::time::Duration::from_nanos(16_666_667)),
+            QUALITY_STEP_INTERVAL,
+        );
         if fault.load(Ordering::Acquire) != 0 {
             return Err(SurfaceFailure::Unavailable);
         }

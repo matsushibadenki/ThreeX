@@ -137,8 +137,28 @@ struct Backend {
     log: Arc<Mutex<Vec<Lod>>>,
     cuts: Option<CutLog>,
     retirement: Option<Arc<std::sync::atomic::AtomicBool>>,
+    prefetch: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 impl SurfaceBackend for Backend {
+    fn geometry_prefetch_budget(
+        &self,
+        base: threex_renderer::streaming::RequestBudget,
+    ) -> threex_renderer::streaming::RequestBudget {
+        if self
+            .prefetch
+            .as_ref()
+            .is_some_and(|flag| !flag.load(Ordering::Acquire))
+        {
+            threex_renderer::streaming::RequestBudget {
+                requests: 0,
+                visits: 0,
+                bytes: 0,
+            }
+        } else {
+            base
+        }
+    }
+
     fn asset_retirement(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
         self.retirement.clone().map(|signal| {
             Box::new(move || signal.load(Ordering::Acquire)) as Box<dyn Fn() -> bool + Send>
@@ -222,6 +242,7 @@ fn backend(bytes: u64, log: Arc<Mutex<Vec<Lod>>>) -> Box<dyn SurfaceBackend> {
         manifests: BTreeMap::new(),
         cuts: None,
         retirement: None,
+        prefetch: None,
         log,
     })
 }
@@ -613,6 +634,7 @@ fn hierarchy_breadth_first_delivery_reuses_metadata_and_keeps_partial_coverage()
                 log: Arc::new(Mutex::new(Vec::new())),
                 cuts: Some(cuts.clone()),
                 retirement: None,
+                prefetch: None,
             }),
             64,
             64,
@@ -806,6 +828,61 @@ fn streaming_view() -> threex_renderer::streaming::StreamingView {
     }
 }
 #[test]
+fn adaptive_prefetch_preserves_roots_and_resumes_detail() {
+    use threex_renderer::streaming::RequestBudget;
+    let t = Temp::new();
+    let path = t.0.join("hierarchy");
+    let reference = hierarchy_fixture(&path);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let prefetch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let surfaces = NativeSurfaces::default();
+    let target = surfaces
+        .attach(
+            1,
+            Box::new(Backend {
+                pool: PagePool::new(1 << 20, 16),
+                manifests: BTreeMap::new(),
+                log: Arc::new(Mutex::new(Vec::new())),
+                cuts: None,
+                retirement: None,
+                prefetch: Some(prefetch.clone()),
+            }),
+            64,
+            64,
+        )
+        .unwrap();
+    let worker = JournalWorker::start_native(
+        DocumentStore::new(t.0.join("doc")),
+        WorkerConfig::default(),
+        surfaces.clone(),
+        Arc::new(RecordingSource(reads.clone())),
+    )
+    .unwrap();
+    let c = worker.client();
+    let mut next = 0;
+    bind(&c, &mut next, reference, 1);
+    let batch = WorkerAction::StreamAssets {
+        target,
+        assets: vec![(1, path.clone())],
+        view: Box::new(streaming_view()),
+        budget: RequestBudget {
+            requests: 3,
+            visits: 64,
+            bytes: 32 * 1024 * 1024,
+        },
+    };
+    call(&c, &mut next, batch.clone());
+    assert_eq!(idle(&c, &mut next).streaming_reserved_requests, 1);
+    assert!(surfaces.asset_resident(target, reference, 0));
+    assert!(reads.lock().unwrap().iter().all(|&(page, _)| page == 0));
+
+    prefetch.store(true, Ordering::Release);
+    call(&c, &mut next, batch);
+    assert_eq!(idle(&c, &mut next).streaming_reserved_requests, 4);
+    assert!(reads.lock().unwrap().iter().any(|&(page, _)| page != 0));
+}
+
+#[test]
 fn view_streaming_shares_request_budget_across_roots_and_keeps_parent_coverage() {
     use threex_renderer::streaming::RequestBudget;
     let t = Temp::new();
@@ -823,6 +900,7 @@ fn view_streaming_shares_request_budget_across_roots_and_keeps_parent_coverage()
                 log: Arc::new(Mutex::new(Vec::new())),
                 cuts: Some(cuts.clone()),
                 retirement: None,
+                prefetch: None,
             }),
             64,
             64,
@@ -1031,6 +1109,7 @@ fn combined_asset_budget_preserves_proxy_and_reuses_detached_capacity() {
                 log: Arc::default(),
                 cuts: None,
                 retirement: Some(finished.clone()),
+                prefetch: None,
             }),
             64,
             64,

@@ -1,5 +1,5 @@
 //! Bounded quality steps driven by completed GPU timestamp samples.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::GpuFrameTiming;
 
@@ -34,8 +34,15 @@ impl QualityStep {
     }
 }
 
+struct RecoveryProbe {
+    lower_ns: f64,
+    samples_left: u8,
+}
+
 pub(crate) struct AdaptiveQuality {
     target_ns: f64,
+    min_interval: Duration,
+    changed_at: Option<Instant>,
     step: QualityStep,
     over: u8,
     under: u8,
@@ -43,12 +50,17 @@ pub(crate) struct AdaptiveQuality {
     samples: [f64; 5],
     cursor: usize,
     filled: bool,
+    prediction: bool,
+    recovery: Option<RecoveryProbe>,
+    adjacent_ratios: [f64; QualityStep::MAX as usize],
 }
 
 impl AdaptiveQuality {
-    pub fn new(target: Duration) -> Self {
+    pub fn new(target: Duration, min_interval: Duration) -> Self {
         Self {
             target_ns: target.as_nanos() as f64,
+            min_interval,
+            changed_at: None,
             step: QualityStep::default(),
             over: 0,
             under: 0,
@@ -56,6 +68,9 @@ impl AdaptiveQuality {
             samples: [0.; 5],
             cursor: 0,
             filled: false,
+            prediction: true,
+            recovery: None,
+            adjacent_ratios: [1.; QualityStep::MAX as usize],
         }
     }
 
@@ -63,10 +78,22 @@ impl AdaptiveQuality {
         self.step
     }
 
+    pub fn set_prediction(&mut self, enabled: bool) {
+        self.prediction = enabled;
+        self.recovery = None;
+        self.adjacent_ratios.fill(1.);
+    }
+
     pub fn observe(&mut self, timing: GpuFrameTiming) {
         let ns = timing.culling_ns + timing.drawing_ns + timing.hiz_build_ns;
         if !ns.is_finite() || ns <= 0. {
             return;
+        }
+        if let Some(probe) = &mut self.recovery {
+            probe.samples_left -= 1;
+            if probe.samples_left == 0 {
+                self.recovery = None;
+            }
         }
         self.samples[self.cursor] = ns;
         self.cursor = (self.cursor + 1) % self.samples.len();
@@ -78,13 +105,23 @@ impl AdaptiveQuality {
             self.cooldown -= 1;
             return;
         }
+        if self
+            .changed_at
+            .is_some_and(|at| at.elapsed() < self.min_interval)
+        {
+            return;
+        }
         let mut sorted = self.samples;
         sorted.sort_unstable_by(f64::total_cmp);
         let ns = sorted[sorted.len() / 2];
+        let step = self.step.0;
+        let can_recover = step > 0
+            && (!self.prediction
+                || ns * self.adjacent_ratios[usize::from(step - 1)] <= self.target_ns);
         if ns > self.target_ns * 1.10 {
             self.over += 1;
             self.under = 0;
-        } else if ns < self.target_ns * 0.80 {
+        } else if ns < self.target_ns * 0.80 && can_recover {
             self.under += 1;
             self.over = 0;
         } else {
@@ -100,9 +137,23 @@ impl AdaptiveQuality {
         };
         self.over = 0;
         self.under = 0;
-        if next != self.step.0 {
+        if next != step {
+            if self.prediction {
+                if next < step {
+                    self.recovery = Some(RecoveryProbe {
+                        lower_ns: ns,
+                        samples_left: 48,
+                    });
+                } else if let Some(probe) = self.recovery.take() {
+                    // The recent upgrade was rejected by sustained overload.
+                    // Retain the adjacent cost increase relative to the cheaper tier
+                    // so a genuinely lighter scene can still recover.
+                    self.adjacent_ratios[usize::from(step)] = (ns / probe.lower_ns).clamp(1., 4.);
+                }
+            }
             self.step = QualityStep(next);
             self.cooldown = 4;
+            self.changed_at = (!self.min_interval.is_zero()).then(Instant::now);
         }
     }
 }
@@ -113,7 +164,7 @@ mod tests {
 
     #[test]
     fn quality_requires_sustained_load_and_recovers_gradually() {
-        let mut policy = AdaptiveQuality::new(Duration::from_nanos(1000));
+        let mut policy = AdaptiveQuality::new(Duration::from_nanos(1000), Duration::ZERO);
         let sample = |ns| GpuFrameTiming {
             culling_ns: ns,
             drawing_ns: 10.,

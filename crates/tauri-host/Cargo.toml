@@ -20,3 +20,7 @@ native-gpu-smoke = ["tauri/wry"]
 [[example]]
 name = "window_retirement"
 required-features = ["native-gpu-smoke"]
+
+[[example]]
+name = "window_adaptive_quality"
+required-features = ["native-gpu-smoke"]

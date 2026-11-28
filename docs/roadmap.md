@@ -253,7 +253,9 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 - 🟢 [Done] 部分編集後も変更対象外のmip常駐・メッシュバッファを再利用する。MetalでGPUハンドルと描画結果を照合し、古い結果の拒否と予算・破損時のfallbackを検証（[仕様と再現手順](texture-mip-streaming.md)）。
 - 圧縮率だけでなく展開時間・一時メモリ・誤差・random access効率を比較して方式を選ぶ。
 - 🟢 [Done] GPU timestampに応じたLOD誤差しきい値とmip読み込み量の4段階制御。Metalで交互負荷・持続負荷・回復・fallbackを検証（[仕様と再現手順](texture-mip-streaming.md)）。
-- 🟠 [Next] GPUフレーム時間に応じた描画解像度とgeometry先読み量の制御を追加する。
+- 🟢 [Done] 同じGPU時間の品質段階で内部描画解像度とgeometry詳細先読み量を制御。Metalで解像度の低下・回復、LOD／mip fallbackを検証（[仕様と再現手順](texture-mip-streaming.md)）。
+- 🟢 [Done] 独立したTauri WebviewWindowで動的解像度の有効・無効と60秒の負荷変動をMetalで計測。線形サンプラーと400 msの最短切り替え間隔を導入し、ルートLOD・粗いmipのfallbackを検証（[測定結果と再現手順](texture-mip-streaming.md)）。
+- 🟠 [Next] 隣接段階のGPU時間差を使い、負荷区間内に残る品質の往復を抑える。
 - 操作中は応答性、停止後は詳細化を優先し、idle時は既存on-demand schedulerで描画を停止する。
 - 電池動作／低電力設定／長時間負荷で使う品質profileを用意し、機種名だけで固定品質を決めない。
 - Metal固有のheap等はwgpu経路の計測後に検討し、必須機能にせずportableなbuffer poolを維持する。

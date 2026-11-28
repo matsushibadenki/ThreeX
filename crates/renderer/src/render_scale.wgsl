@@ -22,3 +22,9 @@ struct Output {
     let t = fract(p);
     return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
 }
+
+@group(0) @binding(1) var linear_filter: sampler;
+
+@fragment fn fs_filtered(input: Output) -> @location(0) vec4<f32> {
+    return textureSample(image, linear_filter, input.uv);
+}

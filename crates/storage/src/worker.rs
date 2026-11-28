@@ -743,6 +743,15 @@ impl Service {
         self.load_stats.pending(self.loads.len());
         outcome(self, AssetLoadStatus::Queued, Some(ticket))
     }
+    fn reduced_geometry_prefetch(
+        &self,
+        target: threex_renderer::native::SurfaceHandle,
+    ) -> Option<RequestBudget> {
+        let base = RequestBudget::default();
+        let cap = self.surfaces.geometry_prefetch_budget(target, base);
+        (cap != base).then_some(cap)
+    }
+
     fn stream_assets(
         &mut self,
         target: threex_renderer::native::SurfaceHandle,
@@ -947,6 +956,20 @@ impl Service {
                         self.load_stats.streaming_reserved_requests += used.requests as u64;
                         self.load_stats.streaming_visits += used.visits as u64;
                         job.remaining = plan.pages.into();
+                    }
+                } else if let Some(mut budget) = self.reduced_geometry_prefetch(job.target) {
+                    // Explicit detail loads have no view. Use conservative projected
+                    // error and preserve complete child groups under the reduced cap.
+                    let view = threex_renderer::streaming::StreamingView {
+                        camera: [0; 16],
+                        size: [0; 2],
+                        error_pixels: 2f32.to_bits(),
+                    };
+                    if let Some(model) = document.scene().world_transform(job.guard.entity()) {
+                        job.remaining =
+                            threex_renderer::streaming::plan(&manifest, &model, view, &mut budget)
+                                .pages
+                                .into();
                     }
                 } else if let Some(h) = manifest.hierarchy() {
                     let mut order: Vec<u32> =
