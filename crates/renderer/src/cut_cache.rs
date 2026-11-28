@@ -141,7 +141,19 @@ impl CutCache {
         manifest: &AssetManifest,
         pool: &PagePool<T>,
         view: CutView,
+        error: impl FnMut(&threex_core::lod_hierarchy::LodNode) -> f64,
+    ) -> (Vec<PageSelection>, usize) {
+        self.select_with_refinement(source, manifest, pool, view, error, None)
+    }
+
+    pub fn select_with_refinement<T>(
+        &mut self,
+        source: u32,
+        manifest: &AssetManifest,
+        pool: &PagePool<T>,
+        view: CutView,
         mut error: impl FnMut(&threex_core::lod_hierarchy::LodNode) -> f64,
+        mut refinement: Option<&mut Vec<usize>>,
     ) -> (Vec<PageSelection>, usize) {
         let key = Key {
             reference: manifest.reference(),
@@ -160,6 +172,17 @@ impl CutCache {
             && entry.key == key
         {
             self.stats.hits += 1;
+            if let Some(refinement) = &mut refinement {
+                refinement.extend(
+                    entry
+                        .history
+                        .iter()
+                        .filter_map(|(&id, &yes)| yes.then_some(id)),
+                );
+                if view.root {
+                    refinement.push(0);
+                }
+            }
             return (entry.cut.clone(), 0);
         }
         self.stats.misses += 1;
@@ -178,6 +201,11 @@ impl CutCache {
             .unwrap_or_default();
         let (cut, visited) = pool.select_cut_counted(manifest, view.budget, |id, node| {
             if id == 0 {
+                if view.root
+                    && let Some(refinement) = &mut refinement
+                {
+                    refinement.push(0);
+                }
                 return view.root;
             }
             let previous = history.get(&id).copied().unwrap_or(false);
@@ -189,6 +217,9 @@ impl CutCache {
                 };
             let refine = error(node) > threshold;
             history.insert(id, refine);
+            if refine && let Some(refinement) = &mut refinement {
+                refinement.push(id);
+            }
             refine
         });
         let entry = Entry {
@@ -270,9 +301,17 @@ mod tests {
         }
         assert!(spatial.rebalance());
         cache.begin(d.scene().asset_layout_stamp());
-        let (hit, visits) = cache.select(0, &manifest, &pool, view(), |_| {
-            panic!("cache hit must not assess bounds")
-        });
+        let mut refinement = Vec::new();
+        let (hit, visits) = cache.select_with_refinement(
+            0,
+            &manifest,
+            &pool,
+            view(),
+            |_| panic!("cache hit must not assess bounds"),
+            Some(&mut refinement),
+        );
+        assert_eq!(refinement.len(), 3);
+        assert!(refinement.contains(&0));
         assert_eq!(hit, fine);
         assert_eq!(visits, 0);
         // Camera changes invalidate cut but preserve deep refinement in the dead band.

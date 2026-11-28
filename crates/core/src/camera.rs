@@ -47,7 +47,34 @@ impl Perspective {
     }
     /// Nodes are root-to-camera TRS, nine floats each. No Document or Scene copies are needed.
     pub fn view_projection(self, nodes: &[f32]) -> Result<[[f32; 4]; 4], CameraError> {
-        let projection = self.matrix()?;
+        self.view_projection_with_offset(nodes, None)
+    }
+
+    /// Offset contains full size, top-left origin, tile size and film shift / film width.
+    pub fn view_projection_with_offset(
+        self,
+        nodes: &[f32],
+        offset: Option<[f32; 7]>,
+    ) -> Result<[[f32; 4]; 4], CameraError> {
+        let mut projection = self.matrix()?;
+        if let Some(values) = offset {
+            let [full_width, full_height, x, y, width, height, film] = values;
+            if values.iter().any(|v| !v.is_finite())
+                || full_width <= 0.
+                || full_height <= 0.
+                || width <= 0.
+                || height <= 0.
+            {
+                return Err(CameraError::InvalidProjection);
+            }
+            projection[0][0] *= full_width / width;
+            projection[1][1] *= full_height / height;
+            projection[2][0] = (2. * x + width - full_width) / width + film * projection[0][0];
+            projection[2][1] = (full_height - 2. * y - height) / height;
+            if projection.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(CameraError::InvalidProjection);
+            }
+        }
         if nodes.is_empty()
             || !nodes.len().is_multiple_of(9)
             || nodes.iter().any(|v| !v.is_finite())
@@ -113,6 +140,54 @@ fn inverse(m: [[f32; 4]; 4]) -> Result<[[f32; 4]; 4], CameraError> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zoom_tile_and_film_match_public_js_projection() {
+        let camera = Perspective {
+            fov: 90.,
+            aspect: 2.,
+            near: 1.,
+            far: 10.,
+            zoom: 2.,
+        };
+        let vp = camera
+            .view_projection_with_offset(
+                &[0., 0., 0., 0., 0., 0., 1., 1., 1.],
+                Some([800., 400., 400., 0., 400., 400., 0.25]),
+            )
+            .unwrap();
+        assert_eq!(vp[0][0], 2.);
+        assert_eq!(vp[1][1], 2.);
+        assert_eq!(vp[2], [1.5, 0., -10. / 9., -1.]);
+        assert_eq!(vp[3][2], -10. / 9.);
+    }
+    #[test]
+    fn right_tile_and_film_shift_preserve_webgpu_depth() {
+        let camera = Perspective {
+            fov: 90.,
+            aspect: 2.,
+            near: 1.,
+            far: 10.,
+            zoom: 1.,
+        };
+        let pose = [0., 0., 0., 0., 0., 0., 1., 1., 1.];
+        let centered = camera.matrix().unwrap();
+        let tile = camera
+            .view_projection_with_offset(&pose, Some([800., 400., 400., 0., 400., 400., 0.]))
+            .unwrap();
+        assert_eq!(tile[0][0], 2. * centered[0][0]);
+        assert_eq!(tile[2], [1., 0., centered[2][2], -1.]);
+        assert_eq!(tile[3], centered[3]);
+        let film = camera
+            .view_projection_with_offset(&pose, Some([1., 1., 0., 0., 1., 1., 0.25]))
+            .unwrap();
+        assert_eq!(film[2][0], 0.25 * centered[0][0]);
+        assert!(
+            camera
+                .view_projection_with_offset(&pose, Some([1., 1., 0., 0., 0., 1., 0.]))
+                .is_err()
+        );
+    }
+
     use super::*;
     fn camera() -> Perspective {
         Perspective {

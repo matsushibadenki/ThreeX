@@ -29,3 +29,41 @@ test('renderer sends camera state to Rust and preserves dirty edits when Rust re
  renderer.runtime={render_camera(commands,nodes,projection,w,h){calls++;assert.equal(nodes.length,18);assert.equal(projection.length,5);assert.equal(w,64);assert.equal(h,48);if(calls===1)throw Error('Singular camera');assert.ok(commands.length>0);}};
  assert.throws(()=>renderer.render(scene,camera),/Singular camera/);assert.equal(renderer.bridge.known.size,0);renderer.render(scene,camera);assert.equal(renderer.bridge.known.size,1);
 });
+test('view offsets and film settings preserve the centered camera transport when cleared',()=>{
+ const camera=new PerspectiveCamera();
+ camera.setViewOffset(800,400,400,0,400,400);
+ assert.equal(camera.aspect,2);
+ assert.deepEqual([...cameraState(camera).projection.slice(5)],[800,400,400,0,400,400,0]);
+ assert.equal(camera.getFilmWidth(),35);
+ assert.equal(camera.getFilmHeight(),17.5);
+ assert.throws(()=>camera.setViewOffset(800,0,0,0,400,400),/projection/);
+ assert.equal(camera.view.offsetX,400);
+ camera.clearViewOffset();
+ assert.equal(cameraState(camera).projection.length,5);
+ camera.filmGauge=40;camera.filmOffset=10;
+ assert.deepEqual([...cameraState(camera).projection.slice(5)],[1,1,0,0,1,1,.25]);
+});
+
+test('focal length round trips and published matrices combine tile, zoom and film shift',()=>{
+ const camera=new PerspectiveCamera(90,2,1,10);
+ const matrix=camera.projectionMatrix;
+ close(camera.getFocalLength(),8.75);
+ camera.setFocalLength(20);
+ close(camera.getFocalLength(),20);
+ assert.throws(()=>camera.setFocalLength(0),/focal length/);
+ close(camera.getFocalLength(),20);
+ camera.setFocalLength(8.75);
+ camera.zoom=2;
+ close(camera.getEffectiveFOV(),Math.atan(.5)*360/Math.PI);
+ camera.filmOffset=8.75;
+ camera.setViewOffset(800,400,400,0,400,400);
+ assert.equal(camera.projectionMatrix,matrix);
+ const m=matrix.elements, inv=camera.projectionMatrixInverse.elements;
+ close(m[0],2);close(m[5],2);close(m[8],1.5);close(m[9],0);
+ close(m[10],-10/9);close(m[14],-10/9);
+ for(let c=0;c<4;c++)for(let r=0;r<4;r++){
+  close([0,1,2,3].reduce((sum,k)=>sum+m[k*4+r]*inv[c*4+k],0),c===r?1:0);
+ }
+ camera.clearViewOffset();
+ close(m[0],1);close(m[8],.25);
+});

@@ -1,12 +1,36 @@
 // Camera authoring only. Projection and affine view inversion run in Rust.
 const finite32 = v => Number.isFinite(v) && Number.isFinite(Math.fround(v));
+export function cameraProjection(camera) {
+ const {fov,aspect,near,far,zoom,filmGauge,filmOffset,view}=camera;
+ const packed=new Float32Array([fov,aspect,near,far,zoom]);
+ if(!packed.every(Number.isFinite)||!(packed[0]>0&&packed[0]<180&&packed[1]>0&&packed[2]>0&&packed[3]>packed[2]&&packed[4]>0))throw Error('Invalid camera projection');
+ if(!finite32(filmGauge)||Math.fround(filmGauge)<=0||!finite32(filmOffset))throw Error('Invalid camera projection');
+ if(!view?.enabled&&filmOffset===0)return packed;
+ const {fullWidth,fullHeight,offsetX,offsetY,width,height}=view?.enabled?view:{fullWidth:1,fullHeight:1,offsetX:0,offsetY:0,width:1,height:1};
+ const extra=new Float32Array([fullWidth,fullHeight,offsetX,offsetY,width,height,filmOffset/(filmGauge*Math.min(aspect,1))]);
+ if(!extra.every(Number.isFinite)||!(extra[0]>0&&extra[1]>0&&extra[4]>0&&extra[5]>0))throw Error('Invalid camera projection');
+ return new Float32Array([...packed,...extra]);
+}
+// Column-major WebGPU projection and its analytic inverse for synchronous inspection.
+export function projectionMatrices(camera) {
+ const [fov,aspect,near,far,zoom,fullWidth=1,fullHeight=1,x=0,y=0,width=1,height=1,film=0]=cameraProjection(camera);
+ const focal=zoom/Math.tan(fov*Math.PI/360);
+ const sx=focal/aspect*(fullWidth/width);
+ const sy=focal*(fullHeight/height);
+ const ox=(2*x+width-fullWidth)/width+film*sx;
+ const oy=(fullHeight-2*y-height)/height;
+ const depth=far/(near-far);
+ const translation=near*depth;
+ const matrix=[sx,0,0,0, 0,sy,0,0, ox,oy,depth,-1, 0,0,translation,0];
+ const inverse=[1/sx,0,0,0, 0,1/sy,0,0, 0,0,0,1/translation, ox/sx,oy/sy,-1,depth/translation];
+ if(!matrix.every(finite32)||!inverse.every(Number.isFinite)||Math.fround(sx)===0||Math.fround(sy)===0||Math.fround(translation)===0)throw Error('Invalid camera projection');
+ return {matrix,inverse};
+}
 export function cameraState(camera) {
- const projection=[camera.fov,camera.aspect,camera.near,camera.far,camera.zoom];
- if(!projection.every(finite32)||!(camera.fov>0&&camera.fov<180&&camera.aspect>0&&camera.near>0&&camera.far>camera.near&&camera.zoom>0))throw Error('Invalid camera projection');
+ const projection=cameraProjection(camera);
  const chain=[],seen=new Set();for(let n=camera;n;n=n.parent){if(seen.has(n)||n._disposed)throw Error('Invalid camera hierarchy');seen.add(n);chain.push(n);}
  const nodes=[];for(const n of chain.reverse()){const pose=[...n.position._v,...n.rotation._v,...n.scale._v];if(!pose.every(finite32)||pose.slice(6).some(v=>Math.fround(v)===0))throw Error('Invalid camera transform');nodes.push(...pose);}
- const packed=new Float32Array(projection);if(!(packed[0]>0&&packed[0]<180&&packed[1]>0&&packed[2]>0&&packed[3]>packed[2]&&packed[4]>0))throw Error('Invalid camera projection');
- return {nodes:new Float32Array(nodes),projection:packed};
+ return {nodes:new Float32Array(nodes),projection};
 }
 const identity=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 function multiply(a,b){const m=new Array(16).fill(0);for(let c=0;c<4;c++)for(let r=0;r<4;r++)for(let k=0;k<4;k++)m[c*4+r]+=a[k*4+r]*b[c*4+k];return m;}

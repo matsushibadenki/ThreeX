@@ -50,7 +50,7 @@ mod browser {
             width: u32,
             height: u32,
         ) -> Result<(), JsValue> {
-            if projection.len() != 5 {
+            if !matches!(projection.len(), 5 | 12) {
                 return Err(JsValue::from_str("Invalid camera projection"));
             }
             let p = threex_core::Perspective {
@@ -61,7 +61,7 @@ mod browser {
                 zoom: projection[4],
             };
             let vp = p
-                .view_projection(nodes)
+                .view_projection_with_offset(nodes, projection[5..].try_into().ok())
                 .map_err(|e| JsValue::from_str(&format!("Invalid camera: {e:?}")))?;
             let flat: [f32; 16] = std::array::from_fn(|i| vp[i / 4][i % 4]);
             self.render(commands, &flat, width, height)

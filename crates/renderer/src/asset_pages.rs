@@ -98,6 +98,9 @@ impl<T> PagePool<T> {
             residency: 0,
         }
     }
+    pub(crate) fn resident_handle(&self, reference: AssetRef, page: u32) -> Option<ResourceHandle> {
+        self.ready.get(&(reference, page)).map(|entry| entry.handle)
+    }
     pub fn is_resident(&self, reference: AssetRef, page: u32) -> bool {
         self.ready.contains_key(&(reference, page))
     }
@@ -1101,6 +1104,9 @@ pub(crate) mod hierarchy_tests {
         simplify::SimplifyBudget,
     };
     pub(crate) fn fixture() -> (AssetManifest, Vec<Vec<u8>>) {
+        fixture_with_leaf_size(2)
+    }
+    pub(crate) fn fixture_with_leaf_size(leaf_triangles: usize) -> (AssetManifest, Vec<Vec<u8>>) {
         let v = [
             [0., 0., 1.],
             [0., 0., -1.],
@@ -1124,7 +1130,7 @@ pub(crate) mod hierarchy_tests {
             &t,
             &[],
             ClusterBudget {
-                leaf_triangles: 2,
+                leaf_triangles,
                 max_triangles: 8,
                 max_nodes: 7,
             },
@@ -1145,7 +1151,9 @@ pub(crate) mod hierarchy_tests {
             HierarchyManifest::prepare(AssetId::from_bytes([81; 16]).unwrap(), 1, &source).unwrap();
         (
             AssetManifest::decode(&bytes, m.reference()).unwrap(),
-            (0..7).map(|n| encode_page(&source, n).unwrap().1).collect(),
+            (0..source.hierarchy.nodes().len() as u32)
+                .map(|n| encode_page(&source, n).unwrap().1)
+                .collect(),
         )
     }
     #[test]

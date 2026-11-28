@@ -47,7 +47,9 @@
 - 🟢 [Done] view全体のcluster／triangle描画budgetとcoverage floor診断（[仕様](view-draw-budget.md)）。
 - 🟢 [Done] cut cache優先度・巡回受付・有界退避履歴（[仕様](cut-cache-fairness.md)）。
 - 🟢 [Done] view依存streaming batch・SSE優先度・共有request budget（[仕様](view-streaming.md)）。
-- 🟠 [Next] resident-aware要求統合・asset横断優先queue。camera view offset／film設定などの互換API。
+- 🟢 [Done] 常駐pageの再要求抑制、互換batch統合、asset横断優先queue。
+- 🟢 [Done] PerspectiveCameraのview offsetとfilm設定互換。
+- 🟢 [Done] PerspectiveCameraの焦点距離APIと投影行列・逆行列の公開。
 - ⭕️ [Pending] compute gatherの実GPU readback・性能・閾値調整。
 - 🟢 [Done] Release CPU scene benchmark at 100 / 1k / 10k / 100k objects, before/after CSV.
 - 🔴 [Later] GPU Scene／compute cullingと10万cube比較：巨大geometry計画G03／G04の後、G05で実装・比較。
@@ -211,7 +213,11 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 
 ### G05：GPU culling・indirect draw・occlusion
 
-🔴 [Later] G03のCPU参照版とG04のresidencyを維持してGPUへ移す。
+🟢 [Done] G05の最初の段階として、既存Instance bankを使うプリミティブのGPU frustum cullingとindirect drawを実装（[仕様](gpu-culling.md)）。
+🟢 [Done] GPU可視Instance圧縮とstorage binding上限に応じた分割。Metalで差分更新・gather cache・直接描画fallbackを検証。
+🟢 [Done] 2段のcluster LODをGPUで選択し、MetalでCPU版のcoverageと照合（[仕様](gpu-culling.md)）。
+🟢 [Done] 多段cluster LODのGPU走査。CPU版とMetalで768ケースのcutを照合。
+🟠 [Next] Hi-Z occlusion。
 
 - computeでInstance／clusterのfrustum cullingとLOD選択を行い、可視リスト・描画引数をGPU内で生成する。
 - storage binding／dispatch上限に合わせて分割し、固定容量queue・可視リストのoverflow時は粗いLODへ退く。
@@ -221,7 +227,8 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 - 既存の差分Instance bank／gatherを流用できる経路は維持し、GPU専用最適化のために全Instance再送へ戻さない。
 
 完了条件：CPU参照版との可視判定比較、上限超過・非対応limits・device lossのfallbackテスト。
-⭕️ [Pending] 実GPUのreadback一致、indirect／Hi-Z描画の正しさ、GPU時間。
+🟢 [Done] プリミティブのGPU引数readbackのCPU照合とMetal indirect描画。
+⭕️ [Pending] Hi-Z描画とGPU時間比較。
 10万cube比較では全描画／CPU culling／GPU culling／LOD＋streamingの差を、同じ入力で測る。
 反復cubeの結果だけで固有geometry数千億ポリゴンへの対応を主張しない。
 
@@ -413,6 +420,6 @@ Group commit仕様・計測・制約：four/group-commit-performance.md。
 ## MuTracerの設計参照
 
 - 🟢 [Done] 一時配置されたMuTracerの設計資料を確認し、[設計参考方針](mutracer-reference.md)を記録。コード・shader・テスト・生成物・assetは流用せず、配置ディレクトリへの依存も追加しない。
-- 🟠 [Next] G03-Bでasset内LOD階層とinstance空間階層、boundsの差分更新、有界background builderを独立設計する。レイ探索用BVHをLOD階層としてそのまま扱わない。
+- 🟢 [Done] G03-Bのasset内LOD階層・instance空間階層・bounds差分更新・有界background builderを独立実装。
 - 🔴 [Later] G04／G06／G07で構築cache・品質制御・局所編集の設計参考にする。既存の差分更新・gather cache・root／proxy fallbackは維持する。
 - ⭕️ [Pending] 同条件の実GPU描画・性能比較。今回MuTracerのビルド・実行・性能測定は行っていない。

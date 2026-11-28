@@ -489,6 +489,14 @@ pub struct WgpuSurface {
     fault: Arc<AtomicU8>,
 }
 impl WgpuSurface {
+    pub fn set_hiz_occlusion(&mut self, enabled: bool) -> bool {
+        self.renderer.set_hiz_occlusion(enabled)
+    }
+
+    pub fn set_gpu_culling(&mut self, enabled: bool) -> bool {
+        self.renderer.set_gpu_culling(enabled)
+    }
+
     pub async fn prepare(
         instance: &wgpu::Instance,
         surface: wgpu::Surface<'static>,
@@ -522,7 +530,10 @@ impl WgpuSurface {
             return Err(SurfaceFailure::Unavailable);
         }
         let (device, queue) = adapter
-            .request_device(&Default::default())
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE,
+                ..Default::default()
+            })
             .await
             .map_err(|_| SurfaceFailure::Unavailable)?;
         let lost = Arc::new(AtomicBool::new(false));

@@ -9,8 +9,11 @@ use cpu_lod::{CpuLodPlanner, CpuLodPolicy, CpuLodStats, InvalidLodPolicy, LodVie
 pub use cut_cache::CutCacheStats;
 pub mod asset_pages;
 pub mod batching;
+mod cluster_lod;
+mod frustum;
 mod gather;
 pub mod geometry;
+mod hiz;
 pub mod mesh_resources;
 pub mod resource_handles;
 use mesh_resources::{MeshBudget, MeshBudgetStatus, MeshCache};
@@ -94,6 +97,11 @@ pub struct Renderer {
     bank_capacities: [usize; 3],
     banked: bool,
     gather: Option<gather::Gather>,
+    frustum: Option<frustum::Frustum>,
+    gpu_culling: bool,
+    hiz: Option<hiz::HiZ>,
+    hiz_enabled: bool,
+    cluster_lod: Option<cluster_lod::ClusterLod>,
     gather_plans: gather::PlanCache,
     instances: wgpu::Buffer,
     camera: wgpu::Buffer,
@@ -152,7 +160,12 @@ impl Renderer {
         });
         let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:None,layout:Some(&pl),vertex:wgpu::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[wgpu::VertexBufferLayout{array_stride:12,step_mode:wgpu::VertexStepMode::Vertex,attributes:&wgpu::vertex_attr_array![0=>Float32x3]},wgpu::VertexBufferLayout{array_stride:80,step_mode:wgpu::VertexStepMode::Instance,attributes:&wgpu::vertex_attr_array![1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32x4]}]},fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),primitive:wgpu::PrimitiveState::default(),depth_stencil:Some(wgpu::DepthStencilState{format:wgpu::TextureFormat::Depth32Float,depth_write_enabled:true,depth_compare:wgpu::CompareFunction::Less,stencil:Default::default(),bias:Default::default()}),multisample:Default::default(),multiview:None,cache:None});
         let gather = gather::Gather::new(&device);
-        let storage = if gather.is_some() {
+        let frustum = frustum::Frustum::new(&device);
+        let hiz = frustum.as_ref().and_then(|_| hiz::HiZ::new(&device));
+        let cluster_lod = frustum
+            .as_ref()
+            .map(|_| cluster_lod::ClusterLod::new(&device));
+        let storage = if gather.is_some() || frustum.is_some() {
             wgpu::BufferUsages::STORAGE
         } else {
             wgpu::BufferUsages::empty()
@@ -202,6 +215,11 @@ impl Renderer {
             bank_capacities: [1; 3],
             banked: false,
             gather,
+            frustum,
+            gpu_culling: false,
+            hiz,
+            hiz_enabled: false,
+            cluster_lod,
             gather_plans: Default::default(),
             instances,
             camera,
@@ -387,6 +405,31 @@ impl Renderer {
         self.asset_views_dirty = false;
         changed
     }
+    /// Enables conservative GPU frustum rejection for primitive draw blocks.
+    /// Returns false when the device lacks the required capability.
+    pub fn set_gpu_culling(&mut self, enabled: bool) -> bool {
+        self.gpu_culling = enabled && self.frustum.is_some();
+        self.gpu_culling
+    }
+
+    /// Enables stable-view Hi-Z rejection for primitive-only frames.
+    pub fn set_hiz_occlusion(&mut self, enabled: bool) -> bool {
+        self.hiz_enabled = enabled && self.hiz.is_some();
+        if let Some(hiz) = &mut self.hiz {
+            hiz.invalidate();
+        }
+        self.hiz_enabled
+    }
+
+    fn primitive_mesh(&self, spec: threex_core::GeometrySpec) -> &MeshBuffers {
+        let default = &self.geometries[spec.kind as usize];
+        if spec.flags() & !15 == 0 {
+            default
+        } else {
+            self.custom.get(&spec).unwrap_or(default)
+        }
+    }
+
     pub fn render(
         &mut self,
         scene: &Scene,
@@ -398,7 +441,7 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
-        let storage = if self.gather.is_some() {
+        let storage = if self.gather.is_some() || self.frustum.is_some() {
             wgpu::BufferUsages::STORAGE
         } else {
             wgpu::BufferUsages::empty()
@@ -493,6 +536,11 @@ impl Renderer {
             self.count = data.len() as u32;
             self.stamp = Some(updates.stamp);
         }
+        if self.mesh_budget_dirty
+            && let Some(hiz) = &mut self.hiz
+        {
+            hiz.invalidate();
+        }
         if self.mesh_budget_dirty {
             self.custom.sync(
                 self.mesh_budget,
@@ -518,6 +566,165 @@ impl Renderer {
         );
         self.queue
             .write_buffer(&self.camera, 0, bytemuck::cast_slice(vp));
+        let hiz_allowed = self.gpu_culling && self.hiz_enabled && self.asset_manifests.is_empty();
+        let viewport = [width, height];
+        let stamp = scene.stamp();
+        let hiz_view = self.hiz.as_mut().and_then(|hiz| {
+            if hiz_allowed && hiz.matches(&stamp, vp, viewport) {
+                hiz.view()
+            } else {
+                hiz.invalidate();
+                None
+            }
+        });
+        let indirect: [Option<Vec<frustum::Dispatch>>; 3] = std::array::from_fn(|bank| {
+            let compute = self.frustum.as_ref().filter(|_| self.gpu_culling)?;
+            let mut jobs = Vec::new();
+            for (spec, range) in self
+                .batches
+                .geometry_draws()
+                .filter(|(spec, _)| spec.kind as usize == bank)
+            {
+                let indices = self.primitive_mesh(spec).count;
+                for range in asset_pages::primitive_ranges(range, &self.asset_views.excluded[bank])
+                {
+                    for first in (range.start..range.end).step_by(frustum::BLOCK as usize) {
+                        if jobs.len() == frustum::MAX_JOBS {
+                            return None;
+                        }
+                        jobs.push([first, (range.end - first).min(frustum::BLOCK), indices, 0]);
+                    }
+                }
+            }
+            let instances = if self.banked {
+                &self.banks[bank]
+            } else {
+                &self.instances
+            };
+            compute.encode(
+                &self.device,
+                &mut encoder,
+                &self.camera,
+                instances,
+                &jobs,
+                hiz_view.as_ref().map(|pyramid| (pyramid, viewport)),
+            )
+        });
+        let asset_camera = threex_core::visibility::BoundsView::new(vp, width, height);
+        self.cut_cache.begin_visible(
+            scene.asset_layout_stamp(),
+            self.cpu_lod
+                .draws
+                .iter()
+                .filter(|draw| self.asset_manifests[&draw.reference].0.is_hierarchical())
+                .flat_map(|draw| {
+                    let manifest = &self.asset_manifests[&draw.reference].0;
+                    let cost = (u32::from(draw.want_detail) << 16) | manifest.page_count() as u32;
+                    draw.range.clone().map(move |source| (source, cost))
+                }),
+        );
+        let mut remaining_visits = self.hierarchy_view_visits;
+        let mut cluster_candidates = Vec::new();
+        let mut hierarchy_cuts = BTreeMap::new();
+        for draw in &self.cpu_lod.draws {
+            let (manifest, proxy) = &self.asset_manifests[&draw.reference];
+            let Some(tree) = manifest.hierarchy() else {
+                continue;
+            };
+            for source in draw.range.clone() {
+                let model = scene.instances()[source as usize].model;
+                let budget = asset_pages::HierarchyCutBudget {
+                    max_visits: self.hierarchy_cut_budget.max_visits.min(remaining_visits),
+                    max_draws: self.hierarchy_cut_budget.max_draws,
+                };
+                let nodes = tree.nodes();
+                let use_gpu = self.gpu_culling
+                    && self.cluster_lod.is_some()
+                    && budget.max_visits > 0
+                    && budget.max_draws <= 64
+                    && cluster_candidates.len() + nodes.len() <= frustum::MAX_JOBS;
+                let mut refinement = Vec::new();
+                let view = cut_cache::CutView {
+                    vp: *vp,
+                    size: [width, height],
+                    model,
+                    policy: self.cpu_lod_policy,
+                    root: draw.want_detail,
+                    budget,
+                };
+                let error = |node: &threex_core::lod_hierarchy::LodNode| {
+                    asset_camera.as_ref().map_or(f64::INFINITY, |v| {
+                        v.assess(node.bounds, &model, node.error).error_pixels
+                    })
+                };
+                let (selected, visited) = if use_gpu {
+                    self.cut_cache.select_with_refinement(
+                        source,
+                        manifest,
+                        &self.asset_pages,
+                        view,
+                        error,
+                        Some(&mut refinement),
+                    )
+                } else {
+                    self.cut_cache
+                        .select(source, manifest, &self.asset_pages, view, error)
+                };
+                remaining_visits -= visited;
+                let gpu = use_gpu.then(|| {
+                    let first = cluster_candidates.len() as u32;
+                    let end = first + nodes.len() as u32;
+                    let mut siblings = vec![0; nodes.len()];
+                    for node in nodes {
+                        for pair in node.children.windows(2) {
+                            siblings[pair[0]] = first + pair[1] as u32;
+                        }
+                    }
+                    let mut refine = vec![false; nodes.len()];
+                    for id in refinement {
+                        refine[id] = true;
+                    }
+                    let pages: Vec<_> = nodes
+                        .iter()
+                        .map(|node| self.asset_pages.resident_handle(draw.reference, node.page))
+                        .collect();
+                    for (id, node) in nodes.iter().enumerate() {
+                        let mesh = pages[id]
+                            .and_then(|h| self.asset_pages.get(h))
+                            .unwrap_or(proxy);
+                        cluster_candidates.push([
+                            mesh.count,
+                            source,
+                            first,
+                            node.children
+                                .first()
+                                .map_or(0, |&child| first + child as u32),
+                            siblings[id],
+                            node.children.len() as u32,
+                            u32::from(pages[id].is_some()),
+                            u32::from(refine[id]),
+                            budget.max_visits.min(nodes.len()) as u32,
+                            budget.max_draws as u32,
+                            end,
+                            0,
+                        ]);
+                    }
+                    // Keep the CPU cut's depth-first draw order, including equal-depth ties.
+                    let mut stack = vec![0];
+                    let mut ordered = Vec::with_capacity(nodes.len());
+                    while let Some(id) = stack.pop() {
+                        ordered.push((id, pages[id]));
+                        stack.extend(nodes[id].children.iter().rev().copied());
+                    }
+                    (first, ordered)
+                });
+                hierarchy_cuts.insert(source, (selected, gpu));
+            }
+        }
+        let cluster_args = self
+            .cluster_lod
+            .as_ref()
+            .and_then(|compute| compute.encode(&self.device, &mut encoder, &cluster_candidates));
         if self.size != (width, height) {
             self.depth = Some(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("depth"),
@@ -530,7 +737,8 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             }));
             self.size = (width, height);
@@ -570,6 +778,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
+            let mut indirect_cursors = [(0, 0); 3];
             let mut primitive_cost = DrawCost::default();
             for (spec, range) in self.batches.geometry_draws() {
                 let kind = spec.kind;
@@ -581,13 +790,7 @@ impl Renderer {
                         self.instances.slice(..)
                     },
                 );
-                let geometry = if spec.flags() & !15 == 0 {
-                    &self.geometries[kind as usize]
-                } else {
-                    self.custom
-                        .get(&spec)
-                        .unwrap_or(&self.geometries[kind as usize])
-                };
+                let geometry = self.primitive_mesh(spec);
                 pass.set_vertex_buffer(0, geometry.vertices.slice(..));
                 pass.set_index_buffer(geometry.indices.slice(..), geometry.format);
                 for range in
@@ -600,25 +803,30 @@ impl Renderer {
                         }
                         .scaled(u64::from(range.end - range.start)),
                     );
-                    pass.draw_indexed(0..geometry.count, 0, range);
+                    let bank = kind as usize;
+                    if let Some(dispatches) = &indirect[bank] {
+                        let (dispatch_index, job_index) = &mut indirect_cursors[bank];
+                        let mut remaining = range.end - range.start;
+                        while remaining != 0 {
+                            let dispatch = &dispatches[*dispatch_index];
+                            pass.set_vertex_buffer(1, dispatch.visible.slice(..));
+                            pass.draw_indexed_indirect(
+                                &dispatch.args,
+                                *job_index as u64 * frustum::ARG_BYTES,
+                            );
+                            remaining -= dispatch.counts[*job_index];
+                            *job_index += 1;
+                            if *job_index == dispatch.counts.len() {
+                                *dispatch_index += 1;
+                                *job_index = 0;
+                            }
+                        }
+                    } else {
+                        pass.draw_indexed(0..geometry.count, 0, range);
+                    }
                 }
             }
             pass.set_vertex_buffer(1, self.instances.slice(..));
-            let asset_camera = threex_core::visibility::BoundsView::new(vp, width, height);
-            self.cut_cache.begin_visible(
-                scene.asset_layout_stamp(),
-                self.cpu_lod
-                    .draws
-                    .iter()
-                    .filter(|draw| self.asset_manifests[&draw.reference].0.is_hierarchical())
-                    .flat_map(|draw| {
-                        let manifest = &self.asset_manifests[&draw.reference].0;
-                        let cost =
-                            (u32::from(draw.want_detail) << 16) | manifest.page_count() as u32;
-                        draw.range.clone().map(move |source| (source, cost))
-                    }),
-            );
-            let mut remaining_visits = self.hierarchy_view_visits;
             // Reserve root/proxy coverage for every visible registered asset instance.
             let minimum = self
                 .cpu_lod
@@ -647,32 +855,7 @@ impl Renderer {
                 let (manifest, proxy) = &self.asset_manifests[&draw.reference];
                 if manifest.is_hierarchical() {
                     for source in draw.range.clone() {
-                        let model = scene.instances()[source as usize].model;
-                        let (mut selected, visited) = self.cut_cache.select(
-                            source,
-                            manifest,
-                            &self.asset_pages,
-                            cut_cache::CutView {
-                                vp: *vp,
-                                size: [width, height],
-                                model,
-                                policy: self.cpu_lod_policy,
-                                root: draw.want_detail,
-                                budget: asset_pages::HierarchyCutBudget {
-                                    max_visits: self
-                                        .hierarchy_cut_budget
-                                        .max_visits
-                                        .min(remaining_visits),
-                                    max_draws: self.hierarchy_cut_budget.max_draws,
-                                },
-                            },
-                            |node| {
-                                asset_camera.as_ref().map_or(f64::INFINITY, |v| {
-                                    v.assess(node.bounds, &model, node.error).error_pixels
-                                })
-                            },
-                        );
-                        remaining_visits -= visited;
+                        let (mut selected, gpu) = hierarchy_cuts.remove(&source).unwrap();
                         let root = self.asset_pages.select(manifest, false);
                         let root_mesh = root
                             .handle
@@ -692,7 +875,26 @@ impl Renderer {
                                 triangles: u64::from(mesh.count / 3),
                             })
                         });
-                        if !allowance.admit(baseline, cost, 1) {
+                        let admitted = allowance.admit(baseline, cost, 1);
+                        if admitted && let (Some(args), Some((first, pages))) = (&cluster_args, gpu)
+                        {
+                            for (i, handle) in pages {
+                                if i != 0 && handle.is_none() {
+                                    continue;
+                                }
+                                let mesh = handle
+                                    .and_then(|h| self.asset_pages.get(h))
+                                    .unwrap_or(proxy);
+                                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                                pass.set_index_buffer(mesh.indices.slice(..), mesh.format);
+                                pass.draw_indexed_indirect(
+                                    args,
+                                    (u64::from(first) + i as u64) * frustum::ARG_BYTES,
+                                );
+                            }
+                            continue;
+                        }
+                        if !admitted {
                             selected.clear();
                             selected.push(root);
                         }
@@ -750,6 +952,13 @@ impl Renderer {
             self.hierarchy_last_visits = self.hierarchy_view_visits - remaining_visits;
             self.view_draw_stats = allowance.stats();
         }
+        if hiz_allowed
+            && hiz_view.is_none()
+            && let Some(hiz) = &mut self.hiz
+            && hiz.build(&self.device, &mut encoder, &depth, viewport)
+        {
+            hiz.remember(stamp, vp, viewport);
+        }
         self.queue.submit([encoder.finish()]);
     }
 }
@@ -775,9 +984,20 @@ mod tests {
                 .request_adapter(&Default::default())
                 .await
                 .expect("GPU adapter");
-            let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    required_features: wgpu::Features::INDIRECT_FIRST_INSTANCE,
+                    required_limits: wgpu::Limits {
+                        max_storage_buffer_binding_size: 2560,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut renderer = super::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+            assert!(renderer.set_gpu_culling(true));
             let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
@@ -1073,7 +1293,116 @@ mod tests {
                 32,
                 &vp,
             );
+            let (manifest, payload) =
+                crate::asset_pages::hierarchy_tests::fixture_with_leaf_size(4);
+            renderer
+                .set_hierarchy_cut_budget(Default::default())
+                .unwrap();
+            renderer.clear_assets();
+            let document = crate::asset_pages::tests::document(manifest.reference());
+            for node in 0..3 {
+                let super::PageAdmission::Load(request) = renderer
+                    .request_asset_page(&document, 1, manifest.clone(), node)
+                    .unwrap()
+                else {
+                    panic!()
+                };
+                renderer
+                    .complete_asset_page(
+                        &document,
+                        request,
+                        Ok(manifest
+                            .decode_page(node, payload[node as usize].clone())
+                            .unwrap()),
+                    )
+                    .unwrap();
+                renderer.render(
+                    document.scene(),
+                    &target.create_view(&Default::default()),
+                    32,
+                    32,
+                    &vp,
+                );
+            }
+            renderer.evict_asset_detail(manifest.reference());
+            renderer.render(
+                document.scene(),
+                &target.create_view(&Default::default()),
+                32,
+                32,
+                &vp,
+            );
+            let mut mixed = threex_core::Scene::default();
+            for id in 1u32..=160 {
+                let mut extra = commands;
+                extra[4..8].copy_from_slice(&id.to_le_bytes());
+                extra[68..72].copy_from_slice(&id.to_le_bytes());
+                let flags = if id % 2 == 0 { 3u32 } else { 7u32 };
+                extra[120..124].copy_from_slice(&flags.to_le_bytes());
+                mixed.apply(&extra).unwrap();
+            }
+            let target_view = target.create_view(&Default::default());
+            renderer.render(&mixed, &target_view, 32, 32, &vp);
+            let mut edit = commands[64..].to_vec();
+            edit[56..60].copy_from_slice(&7u32.to_le_bytes());
+            edit[8..12].copy_from_slice(&10f32.to_le_bytes());
+            mixed.apply(&edit).unwrap();
+            let revision = renderer.batches.revision(0);
+            renderer.render(&mixed, &target_view, 32, 32, &vp);
+            assert_eq!(renderer.batches.revision(0), revision);
+            assert_eq!(renderer.batches.transfer_count(1, false), 1);
+            assert!(matches!(
+                renderer.gather_plans.prepare(
+                    &renderer.device.limits(),
+                    [renderer.instances.size(), renderer.banks[0].size()],
+                    &renderer.batches,
+                    0,
+                    true,
+                ),
+                super::gather::Prepared::Gather { upload: false, .. }
+            ));
+            renderer.set_gpu_culling(false);
+            renderer.render(&mixed, &target_view, 32, 32, &vp);
             assert!(renderer.device.pop_error_scope().await.is_none());
+
+            // Compute is supported, but one aligned storage window cannot fit.
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    required_features: wgpu::Features::INDIRECT_FIRST_INSTANCE,
+                    required_limits: wgpu::Limits {
+                        max_storage_buffer_binding_size: 80,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(super::gather::window_slots(&device.limits()), 0);
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut fallback = super::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+            assert!(fallback.set_gpu_culling(true));
+            let fallback_target = fallback.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 32,
+                    height: 32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            fallback.render(
+                &mixed,
+                &fallback_target.create_view(&Default::default()),
+                32,
+                32,
+                &vp,
+            );
+            assert!(fallback.device.pop_error_scope().await.is_none());
         });
     }
 }

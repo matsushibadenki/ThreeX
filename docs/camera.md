@@ -29,8 +29,7 @@ renderer.render(scene, camera);
 ```
 
 updateProjectionMatrixは設定を検証する。実際の行列生成はrender時のRust側で行うため、
-パラメータ変更が古いJS側projection cacheに残らない。film offset／view offset／物理camera APIや
-JSのMatrix4／Quaternion互換APIはこの実装範囲に含めない。
+パラメータ変更が古いJS側projection cacheに残らない。view offsetとfilm設定は以下の仕様に従う。
 
 ## Runtime接続
 
@@ -58,7 +57,7 @@ f32丸めでのfar=near拒否、Rustへの状態送信、Rust拒否後のdirty�
 実GPU／nativeの視点描画・クリッピング確認も保留。CPUテストを実機描画の成功として扱わない。
 
 🟢 [Done] Plane／Sphere geometryと対応描画：[geometry](geometry.md)。
-🟠 [Next] cameraのview offset／film設定などの互換API拡張。
+🟢 [Done] PerspectiveCameraの焦点距離APIと投影行列・逆行列の公開。
 
 English: Camera rotation, parent transforms, zoom and world-space lookAt are implemented.
 Rust computes the full affine view inverse and WebGPU projection; JS sends camera authoring state only.
@@ -66,3 +65,32 @@ LookAt rejects nonuniform/reflected parent transforms. Browser/WASM rendering ve
 
 简体中文：已实现相机旋转、父级Transform、缩放和世界坐标lookAt。Rust计算完整仿射逆矩阵及WebGPU投影，
 JS仅传递相机状态。lookAt不支持父级非均匀缩放或反射。浏览器／WASM绘制验证仍待完成。
+
+### View offset and film settings
+
+🟢 [Done] `setViewOffset(fullWidth, fullHeight, offsetX, offsetY, width, height)`
+sets the full-image aspect and selects a tile measured from the top-left corner.
+`clearViewOffset()` disables cropping and retains that aspect. `filmGauge`
+defaults to 35 and `filmOffset` to zero. `getFilmWidth()` and
+`getFilmHeight()` derive the film dimensions from the aspect ratio.
+
+日本語：左上原点のタイル指定とfilmの水平シフトに対応。RustがWebGPU用の投影を計算する。
+简体中文：支持以左上角为原点的分块视图及胶片水平偏移，由Rust计算WebGPU投影。
+
+The centered camera still sends five floats. An active view offset or film
+shift sends twelve. Rebuild the WASM package for the extended format.
+
+### Focal length and published matrices
+
+`getFocalLength()` and `setFocalLength(mm)` use the current film height.
+`getEffectiveFOV()` includes zoom. `projectionMatrix.elements` and
+`projectionMatrixInverse.elements` expose 16 column-major values with WebGPU
+depth 0–1. Calls to `updateProjectionMatrix()` refresh these arrays after
+direct edits. Focal length and tile setters refresh them automatically.
+The public matrices are synchronous JS snapshots of the projection parameters.
+Rust computes the rendering projection from the same packed parameters.
+Numeric comparisons allow for floating-point rounding.
+
+日本語：焦点距離は現在のフィルム高さから換算し、実効画角にはzoomを反映する。
+投影行列と逆行列はWebGPU深度0–1の列優先配列として公開する。
+简体中文：焦距按胶片高度换算，有效视场角计入缩放。投影矩阵与逆矩阵以WebGPU深度0–1的列主序数组公开。

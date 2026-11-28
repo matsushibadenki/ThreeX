@@ -41,7 +41,7 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     }
     a
 }
-fn window_slots(limits: &wgpu::Limits) -> u64 {
+pub(crate) fn window_slots(limits: &wgpu::Limits) -> u64 {
     let alignment = u64::from(limits.min_storage_buffer_offset_alignment).max(1);
     let unit = alignment / gcd(alignment, 80);
     u64::from(limits.max_storage_buffer_binding_size) / 80 / unit * unit

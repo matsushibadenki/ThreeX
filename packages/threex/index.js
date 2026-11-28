@@ -1,4 +1,4 @@
-import {cameraState, lookAt as cameraLookAt} from './camera.js';
+import {projectionMatrices,cameraState, lookAt as cameraLookAt} from './camera.js';
 let nextId = 1;
 export class Vector3 {
  constructor(x=0,y=0,z=0,changed=()=>{}) {this._v=[x,y,z];this.changed=changed;}
@@ -40,8 +40,48 @@ export class Mesh extends Object3D {
  dispose(){this._material?._listeners.delete(this._materialChanged);super.dispose();}
 }
 export class PerspectiveCamera extends Object3D {
- constructor(fov=75,aspect=1,near=.1,far=1000){super();Object.assign(this,{fov,aspect,near,far,zoom:1});this.up=new Vector3(0,1,0);this.updateProjectionMatrix();}
- updateProjectionMatrix(){cameraState(this);return this;}
+ constructor(fov=75,aspect=1,near=.1,far=1000){
+  super();
+  Object.assign(this,{fov,aspect,near,far,zoom:1,filmGauge:35,filmOffset:0,view:null});
+  this.up=new Vector3(0,1,0);
+  this.projectionMatrix={elements:[]};
+  this.projectionMatrixInverse={elements:[]};
+  this.updateProjectionMatrix();
+ }
+ getFilmWidth(){return this.filmGauge*Math.min(this.aspect,1);}
+ getFilmHeight(){return this.filmGauge/Math.max(this.aspect,1);}
+ getFocalLength(){return this.getFilmHeight()/(2*Math.tan(this.fov*Math.PI/360));}
+ getEffectiveFOV(){return 360/Math.PI*Math.atan(Math.tan(this.fov*Math.PI/360)/this.zoom);}
+ setFocalLength(focalLength){
+  if(!Number.isFinite(focalLength)||focalLength<=0)throw Error('Invalid focal length');
+  const fov=360/Math.PI*Math.atan(this.getFilmHeight()/2/focalLength);
+  const matrices=projectionMatrices({...this,fov});
+  this.fov=fov;
+  this._storeProjection(matrices);
+ }
+ setViewOffset(fullWidth,fullHeight,offsetX,offsetY,width,height){
+  const view={enabled:true,fullWidth,fullHeight,offsetX,offsetY,width,height};
+  const aspect=fullWidth/fullHeight;
+  const matrices=projectionMatrices({...this,aspect,view});
+  this.aspect=aspect;this.view=view;
+  this._storeProjection(matrices);
+ }
+ clearViewOffset(){
+  const view=this.view?{...this.view,enabled:false}:null;
+  const matrices=projectionMatrices({...this,view});
+  if(this.view)this.view.enabled=false;
+  this._storeProjection(matrices);
+ }
+ _storeProjection({matrix,inverse}){
+  for(let i=0;i<16;i++){
+   this.projectionMatrix.elements[i]=matrix[i];
+   this.projectionMatrixInverse.elements[i]=inverse[i];
+  }
+ }
+ updateProjectionMatrix(){
+  this._storeProjection(projectionMatrices(this));
+  return this;
+ }
  lookAt(x,y,z){return cameraLookAt(this,x,y,z);}
 }
 // One binary batch per render. IDs never recycle, preventing stale entity reuse.
