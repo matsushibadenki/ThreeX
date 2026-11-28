@@ -217,7 +217,9 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 🟢 [Done] GPU可視Instance圧縮とstorage binding上限に応じた分割。Metalで差分更新・gather cache・直接描画fallbackを検証。
 🟢 [Done] 2段のcluster LODをGPUで選択し、MetalでCPU版のcoverageと照合（[仕様](gpu-culling.md)）。
 🟢 [Done] 多段cluster LODのGPU走査。CPU版とMetalで768ケースのcutを照合。
-🟠 [Next] Hi-Z occlusion。
+🟢 [Done] 静止viewでプリミティブを対象にHi-Z occlusionを実装。カメラと遮蔽物の変更直後をMetalのピクセル読み戻しで検証。
+🟢 [Done] アセットを含むviewでのHi-Zと10万instanceのMetal性能比較（[測定条件と結果](gpu-culling.md)）。
+🟠 [Next] asset cluster自体の遮蔽判定と動的viewでの性能測定。
 
 - computeでInstance／clusterのfrustum cullingとLOD選択を行い、可視リスト・描画引数をGPU内で生成する。
 - storage binding／dispatch上限に合わせて分割し、固定容量queue・可視リストのoverflow時は粗いLODへ退く。
@@ -228,7 +230,9 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 
 完了条件：CPU参照版との可視判定比較、上限超過・非対応limits・device lossのfallbackテスト。
 🟢 [Done] プリミティブのGPU引数readbackのCPU照合とMetal indirect描画。
-⭕️ [Pending] Hi-Z描画とGPU時間比較。
+🟢 [Done] MetalでHi-Zの描画引数と可視ピクセルを検証。
+🟢 [Done] 10万instanceのCPU送信からGPU完了までの比較。
+⭕️ [Pending] GPU timestampによる段階別計測。
 10万cube比較では全描画／CPU culling／GPU culling／LOD＋streamingの差を、同じ入力で測る。
 反復cubeの結果だけで固有geometry数千億ポリゴンへの対応を主張しない。
 

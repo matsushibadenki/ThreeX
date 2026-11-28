@@ -253,6 +253,9 @@ impl Renderer {
         if self.asset_page_budget == (bytes, pages) {
             return;
         }
+        if let Some(hiz) = &mut self.hiz {
+            hiz.invalidate();
+        }
         self.asset_pages = PagePool::new(bytes, pages);
         self.cut_cache = Default::default();
         self.asset_page_budget = (bytes, pages);
@@ -412,7 +415,7 @@ impl Renderer {
         self.gpu_culling
     }
 
-    /// Enables stable-view Hi-Z rejection for primitive-only frames.
+    /// Enables stable-view Hi-Z rejection for primitives.
     pub fn set_hiz_occlusion(&mut self, enabled: bool) -> bool {
         self.hiz_enabled = enabled && self.hiz.is_some();
         if let Some(hiz) = &mut self.hiz {
@@ -428,6 +431,73 @@ impl Renderer {
         } else {
             self.custom.get(&spec).unwrap_or(default)
         }
+    }
+
+    fn encode_asset_occlusion(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        draws: &[hiz::AssetDepthKey],
+        pyramid: &wgpu::TextureView,
+        viewport: [u32; 2],
+    ) -> Option<wgpu::Buffer> {
+        let compute = self.frustum.as_ref()?;
+        // Bound the CPU work for instanced V1 draws as well as per-cluster V2 draws.
+        if draws
+            .iter()
+            .map(|draw| u64::from(draw.range.end - draw.range.start))
+            .sum::<u64>()
+            > 16_384
+        {
+            return None;
+        }
+        let jobs: Vec<_> = draws
+            .iter()
+            .map(|draw| {
+                let mesh = draw
+                    .page
+                    .and_then(|h| self.asset_pages.get(h))
+                    .unwrap_or(&self.asset_manifests[&draw.reference].1);
+                let mut job = [0; 12];
+                job[8..11].copy_from_slice(&[
+                    mesh.count,
+                    draw.range.end - draw.range.start,
+                    draw.range.start,
+                ]);
+                if draw.page.is_some() {
+                    let local = draw.bounds.map(f32::from_bits);
+                    let world = scene.instances()
+                        [draw.range.start as usize..draw.range.end as usize]
+                        .iter()
+                        .map(|instance| spatial::world_bounds(local, instance))
+                        .reduce(|a, b| {
+                            let (a, b) = (a?, b?);
+                            Some(std::array::from_fn(|i| {
+                                if i < 3 {
+                                    a[i].min(b[i])
+                                } else {
+                                    a[i].max(b[i])
+                                }
+                            }))
+                        })
+                        .flatten();
+                    if let Some(world) = world {
+                        let bits = world.map(f32::to_bits);
+                        job[..3].copy_from_slice(&bits[..3]);
+                        job[4..7].copy_from_slice(&bits[3..]);
+                        job[11] = 1;
+                    }
+                }
+                job
+            })
+            .collect();
+        compute.encode_asset_hiz(
+            &self.device,
+            encoder,
+            &self.camera,
+            (pyramid, viewport),
+            &jobs,
+        )
     }
 
     pub fn render(
@@ -551,6 +621,9 @@ impl Renderer {
             self.mesh_budget_dirty = false;
         }
         let layout_changed = self.update_asset_views(scene);
+        if layout_changed && let Some(hiz) = &mut self.hiz {
+            hiz.invalidate();
+        }
         self.cpu_lod.sync(
             scene.instances(),
             &self.asset_views,
@@ -566,50 +639,6 @@ impl Renderer {
         );
         self.queue
             .write_buffer(&self.camera, 0, bytemuck::cast_slice(vp));
-        let hiz_allowed = self.gpu_culling && self.hiz_enabled && self.asset_manifests.is_empty();
-        let viewport = [width, height];
-        let stamp = scene.stamp();
-        let hiz_view = self.hiz.as_mut().and_then(|hiz| {
-            if hiz_allowed && hiz.matches(&stamp, vp, viewport) {
-                hiz.view()
-            } else {
-                hiz.invalidate();
-                None
-            }
-        });
-        let indirect: [Option<Vec<frustum::Dispatch>>; 3] = std::array::from_fn(|bank| {
-            let compute = self.frustum.as_ref().filter(|_| self.gpu_culling)?;
-            let mut jobs = Vec::new();
-            for (spec, range) in self
-                .batches
-                .geometry_draws()
-                .filter(|(spec, _)| spec.kind as usize == bank)
-            {
-                let indices = self.primitive_mesh(spec).count;
-                for range in asset_pages::primitive_ranges(range, &self.asset_views.excluded[bank])
-                {
-                    for first in (range.start..range.end).step_by(frustum::BLOCK as usize) {
-                        if jobs.len() == frustum::MAX_JOBS {
-                            return None;
-                        }
-                        jobs.push([first, (range.end - first).min(frustum::BLOCK), indices, 0]);
-                    }
-                }
-            }
-            let instances = if self.banked {
-                &self.banks[bank]
-            } else {
-                &self.instances
-            };
-            compute.encode(
-                &self.device,
-                &mut encoder,
-                &self.camera,
-                instances,
-                &jobs,
-                hiz_view.as_ref().map(|pyramid| (pyramid, viewport)),
-            )
-        });
         let asset_camera = threex_core::visibility::BoundsView::new(vp, width, height);
         self.cut_cache.begin_visible(
             scene.asset_layout_stamp(),
@@ -725,6 +754,208 @@ impl Renderer {
             .cluster_lod
             .as_ref()
             .and_then(|compute| compute.encode(&self.device, &mut encoder, &cluster_candidates));
+        let primitive_cost =
+            self.batches
+                .geometry_draws()
+                .fold(DrawCost::default(), |sum, (spec, range)| {
+                    let triangles = u64::from(self.primitive_mesh(spec).count / 3);
+                    asset_pages::primitive_ranges(
+                        range,
+                        &self.asset_views.excluded[spec.kind as usize],
+                    )
+                    .fold(sum, |sum, range| {
+                        sum.add(
+                            DrawCost {
+                                clusters: 0,
+                                triangles,
+                            }
+                            .scaled(u64::from(range.end - range.start)),
+                        )
+                    })
+                });
+        let mut asset_commands = Vec::new();
+        const MAX_DEPTH_KEYS: usize = 4096;
+        let collect_depth_key = self.gpu_culling && self.hiz_enabled;
+        let mut depth_key = Vec::new();
+        let mut depth_key_overflow = false;
+        // Reserve root/proxy coverage for every visible registered asset instance.
+        let minimum = self
+            .cpu_lod
+            .draws
+            .iter()
+            .fold(DrawCost::default(), |sum, draw| {
+                let (manifest, proxy) = &self.asset_manifests[&draw.reference];
+                let root = self.asset_pages.select(manifest, false);
+                let mesh = root
+                    .handle
+                    .and_then(|h| self.asset_pages.get(h))
+                    .unwrap_or(proxy);
+                sum.add(
+                    DrawCost {
+                        clusters: 1,
+                        triangles: u64::from(mesh.count / 3),
+                    }
+                    .scaled(u64::from(draw.range.end - draw.range.start)),
+                )
+            });
+        let mut allowance = DrawAllowance::new(self.view_draw_budget, minimum.add(primitive_cost));
+        // Primitive meshes have no coarser asset coverage; charge their submitted cost.
+        allowance.admit(primitive_cost, primitive_cost, 0);
+        for draw in &self.cpu_lod.draws {
+            let (manifest, proxy) = &self.asset_manifests[&draw.reference];
+            if manifest.is_hierarchical() {
+                for source in draw.range.clone() {
+                    let (mut selected, gpu) = hierarchy_cuts.remove(&source).unwrap();
+                    let root = self.asset_pages.select(manifest, false);
+                    let root_mesh = root
+                        .handle
+                        .and_then(|h| self.asset_pages.get(h))
+                        .unwrap_or(proxy);
+                    let baseline = DrawCost {
+                        clusters: 1,
+                        triangles: u64::from(root_mesh.count / 3),
+                    };
+                    let cost = selected.iter().fold(DrawCost::default(), |sum, p| {
+                        let mesh = p
+                            .handle
+                            .and_then(|h| self.asset_pages.get(h))
+                            .unwrap_or(proxy);
+                        sum.add(DrawCost {
+                            clusters: 1,
+                            triangles: u64::from(mesh.count / 3),
+                        })
+                    });
+                    let admitted = allowance.admit(baseline, cost, 1);
+                    if !admitted {
+                        selected.clear();
+                        selected.push(root);
+                    }
+                    for page in &selected {
+                        if collect_depth_key && depth_key.len() < MAX_DEPTH_KEYS {
+                            depth_key.push(hiz::AssetDepthKey {
+                                reference: draw.reference,
+                                range: source..source + 1,
+                                page: page.handle,
+                                bounds: page.bounds.map(f32::to_bits),
+                            });
+                        } else if collect_depth_key {
+                            depth_key_overflow = true;
+                        }
+                    }
+                    if admitted && let (Some(_), Some((first, pages))) = (&cluster_args, gpu) {
+                        for (i, handle) in pages {
+                            if i != 0 && handle.is_none() {
+                                continue;
+                            }
+                            asset_commands.push((
+                                draw.reference,
+                                source..source + 1,
+                                handle,
+                                Some((u64::from(first) + i as u64) * frustum::ARG_BYTES),
+                            ));
+                        }
+                        continue;
+                    }
+                    for page in selected {
+                        asset_commands.push((
+                            draw.reference,
+                            source..source + 1,
+                            page.handle,
+                            None,
+                        ));
+                    }
+                }
+                continue;
+            }
+            let mut selected = self.asset_pages.select_hierarchy(
+                manifest,
+                self.cpu_lod.hierarchy(draw.reference),
+                draw.want_detail,
+            );
+            let count = u64::from(draw.range.end - draw.range.start);
+            let root = self.asset_pages.select(manifest, false);
+            let root_mesh = root
+                .handle
+                .and_then(|h| self.asset_pages.get(h))
+                .unwrap_or(proxy);
+            let candidate_mesh = selected
+                .handle
+                .and_then(|h| self.asset_pages.get(h))
+                .unwrap_or(proxy);
+            if !allowance.admit(
+                DrawCost {
+                    clusters: 1,
+                    triangles: u64::from(root_mesh.count / 3),
+                }
+                .scaled(count),
+                DrawCost {
+                    clusters: 1,
+                    triangles: u64::from(candidate_mesh.count / 3),
+                }
+                .scaled(count),
+                count,
+            ) {
+                selected = root;
+            }
+            if collect_depth_key && depth_key.len() < MAX_DEPTH_KEYS {
+                depth_key.push(hiz::AssetDepthKey {
+                    reference: draw.reference,
+                    range: draw.range.clone(),
+                    page: selected.handle,
+                    bounds: selected.bounds.map(f32::to_bits),
+                });
+            } else if collect_depth_key {
+                depth_key_overflow = true;
+            }
+            asset_commands.push((draw.reference, draw.range.clone(), selected.handle, None));
+        }
+        let hiz_allowed = collect_depth_key && !depth_key_overflow;
+        let viewport = [width, height];
+        let stamp = scene.stamp();
+        let hiz_view = self.hiz.as_mut().and_then(|hiz| {
+            if hiz_allowed && hiz.matches(&stamp, vp, viewport, &depth_key) {
+                hiz.view()
+            } else {
+                hiz.invalidate();
+                None
+            }
+        });
+        let asset_hiz_args = hiz_view.as_ref().and_then(|pyramid| {
+            self.encode_asset_occlusion(&mut encoder, scene, &depth_key, pyramid, viewport)
+        });
+        let indirect: [Option<Vec<frustum::Dispatch>>; 3] = std::array::from_fn(|bank| {
+            let compute = self.frustum.as_ref().filter(|_| self.gpu_culling)?;
+            let mut jobs = Vec::new();
+            for (spec, range) in self
+                .batches
+                .geometry_draws()
+                .filter(|(spec, _)| spec.kind as usize == bank)
+            {
+                let indices = self.primitive_mesh(spec).count;
+                for range in asset_pages::primitive_ranges(range, &self.asset_views.excluded[bank])
+                {
+                    for first in (range.start..range.end).step_by(frustum::BLOCK as usize) {
+                        if jobs.len() == frustum::MAX_JOBS {
+                            return None;
+                        }
+                        jobs.push([first, (range.end - first).min(frustum::BLOCK), indices, 0]);
+                    }
+                }
+            }
+            let instances = if self.banked {
+                &self.banks[bank]
+            } else {
+                &self.instances
+            };
+            compute.encode(
+                &self.device,
+                &mut encoder,
+                &self.camera,
+                instances,
+                &jobs,
+                hiz_view.as_ref().map(|pyramid| (pyramid, viewport)),
+            )
+        });
         if self.size != (width, height) {
             self.depth = Some(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("depth"),
@@ -779,7 +1010,7 @@ impl Renderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
             let mut indirect_cursors = [(0, 0); 3];
-            let mut primitive_cost = DrawCost::default();
+
             for (spec, range) in self.batches.geometry_draws() {
                 let kind = spec.kind;
                 pass.set_vertex_buffer(
@@ -796,13 +1027,6 @@ impl Renderer {
                 for range in
                     asset_pages::primitive_ranges(range, &self.asset_views.excluded[kind as usize])
                 {
-                    primitive_cost = primitive_cost.add(
-                        DrawCost {
-                            clusters: 0,
-                            triangles: u64::from(geometry.count / 3),
-                        }
-                        .scaled(u64::from(range.end - range.start)),
-                    );
                     let bank = kind as usize;
                     if let Some(dispatches) = &indirect[bank] {
                         let (dispatch_index, job_index) = &mut indirect_cursors[bank];
@@ -827,127 +1051,31 @@ impl Renderer {
                 }
             }
             pass.set_vertex_buffer(1, self.instances.slice(..));
-            // Reserve root/proxy coverage for every visible registered asset instance.
-            let minimum = self
-                .cpu_lod
-                .draws
-                .iter()
-                .fold(DrawCost::default(), |sum, draw| {
-                    let (manifest, proxy) = &self.asset_manifests[&draw.reference];
-                    let root = self.asset_pages.select(manifest, false);
-                    let mesh = root
-                        .handle
+            if let Some(args) = &asset_hiz_args {
+                for (i, draw) in depth_key.iter().enumerate() {
+                    let mesh = draw
+                        .page
                         .and_then(|h| self.asset_pages.get(h))
-                        .unwrap_or(proxy);
-                    sum.add(
-                        DrawCost {
-                            clusters: 1,
-                            triangles: u64::from(mesh.count / 3),
-                        }
-                        .scaled(u64::from(draw.range.end - draw.range.start)),
-                    )
-                });
-            let mut allowance =
-                DrawAllowance::new(self.view_draw_budget, minimum.add(primitive_cost));
-            // Primitive meshes have no coarser asset coverage; charge their submitted cost.
-            allowance.admit(primitive_cost, primitive_cost, 0);
-            for draw in &self.cpu_lod.draws {
-                let (manifest, proxy) = &self.asset_manifests[&draw.reference];
-                if manifest.is_hierarchical() {
-                    for source in draw.range.clone() {
-                        let (mut selected, gpu) = hierarchy_cuts.remove(&source).unwrap();
-                        let root = self.asset_pages.select(manifest, false);
-                        let root_mesh = root
-                            .handle
-                            .and_then(|h| self.asset_pages.get(h))
-                            .unwrap_or(proxy);
-                        let baseline = DrawCost {
-                            clusters: 1,
-                            triangles: u64::from(root_mesh.count / 3),
-                        };
-                        let cost = selected.iter().fold(DrawCost::default(), |sum, p| {
-                            let mesh = p
-                                .handle
-                                .and_then(|h| self.asset_pages.get(h))
-                                .unwrap_or(proxy);
-                            sum.add(DrawCost {
-                                clusters: 1,
-                                triangles: u64::from(mesh.count / 3),
-                            })
-                        });
-                        let admitted = allowance.admit(baseline, cost, 1);
-                        if admitted && let (Some(args), Some((first, pages))) = (&cluster_args, gpu)
-                        {
-                            for (i, handle) in pages {
-                                if i != 0 && handle.is_none() {
-                                    continue;
-                                }
-                                let mesh = handle
-                                    .and_then(|h| self.asset_pages.get(h))
-                                    .unwrap_or(proxy);
-                                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                                pass.set_index_buffer(mesh.indices.slice(..), mesh.format);
-                                pass.draw_indexed_indirect(
-                                    args,
-                                    (u64::from(first) + i as u64) * frustum::ARG_BYTES,
-                                );
-                            }
-                            continue;
-                        }
-                        if !admitted {
-                            selected.clear();
-                            selected.push(root);
-                        }
-
-                        for selected in selected {
-                            let mesh = selected
-                                .handle
-                                .and_then(|h| self.asset_pages.get(h))
-                                .unwrap_or(proxy);
-                            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                            pass.set_index_buffer(mesh.indices.slice(..), mesh.format);
-                            pass.draw_indexed(0..mesh.count, 0, source..source + 1);
-                        }
-                    }
-                    continue;
+                        .unwrap_or(&self.asset_manifests[&draw.reference].1);
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), mesh.format);
+                    pass.draw_indexed_indirect(args, i as u64 * frustum::ARG_BYTES);
                 }
-                let mut selected = self.asset_pages.select_hierarchy(
-                    manifest,
-                    self.cpu_lod.hierarchy(draw.reference),
-                    draw.want_detail,
-                );
-                let count = u64::from(draw.range.end - draw.range.start);
-                let root = self.asset_pages.select(manifest, false);
-                let root_mesh = root
-                    .handle
+            }
+            for (reference, range, page, indirect_offset) in asset_commands
+                .into_iter()
+                .filter(|_| asset_hiz_args.is_none())
+            {
+                let mesh = page
                     .and_then(|h| self.asset_pages.get(h))
-                    .unwrap_or(proxy);
-                let candidate_mesh = selected
-                    .handle
-                    .and_then(|h| self.asset_pages.get(h))
-                    .unwrap_or(proxy);
-                if !allowance.admit(
-                    DrawCost {
-                        clusters: 1,
-                        triangles: u64::from(root_mesh.count / 3),
-                    }
-                    .scaled(count),
-                    DrawCost {
-                        clusters: 1,
-                        triangles: u64::from(candidate_mesh.count / 3),
-                    }
-                    .scaled(count),
-                    count,
-                ) {
-                    selected = root;
-                }
-                let mesh = selected
-                    .handle
-                    .and_then(|h| self.asset_pages.get(h))
-                    .unwrap_or(proxy);
+                    .unwrap_or(&self.asset_manifests[&reference].1);
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 pass.set_index_buffer(mesh.indices.slice(..), mesh.format);
-                pass.draw_indexed(0..mesh.count, 0, draw.range.clone());
+                if let Some(offset) = indirect_offset {
+                    pass.draw_indexed_indirect(cluster_args.as_ref().unwrap(), offset);
+                } else {
+                    pass.draw_indexed(0..mesh.count, 0, range);
+                }
             }
             self.hierarchy_last_visits = self.hierarchy_view_visits - remaining_visits;
             self.view_draw_stats = allowance.stats();
@@ -957,7 +1085,7 @@ impl Renderer {
             && let Some(hiz) = &mut self.hiz
             && hiz.build(&self.device, &mut encoder, &depth, viewport)
         {
-            hiz.remember(stamp, vp, viewport);
+            hiz.remember(stamp, vp, viewport, depth_key);
         }
         self.queue.submit([encoder.finish()]);
     }
@@ -998,6 +1126,7 @@ mod tests {
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut renderer = super::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
             assert!(renderer.set_gpu_culling(true));
+            assert!(renderer.set_hiz_occlusion(true));
             let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {

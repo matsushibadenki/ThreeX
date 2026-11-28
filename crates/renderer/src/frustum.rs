@@ -8,6 +8,7 @@ pub(crate) const ARG_BYTES: u64 = 20;
 pub(crate) struct Frustum {
     pipeline: wgpu::ComputePipeline,
     hiz_pipeline: Option<wgpu::ComputePipeline>,
+    asset_hiz_pipeline: Option<wgpu::ComputePipeline>,
 }
 
 pub(crate) struct Dispatch {
@@ -109,10 +110,86 @@ impl Frustum {
             && limits.max_sampled_textures_per_shader_stage > 0
             && limits.max_uniform_buffers_per_shader_stage >= 2)
             .then(|| pipeline("cull_hiz"));
+        let asset_hiz_pipeline = (hiz_pipeline.is_some()
+            && limits.max_bindings_per_bind_group >= 8)
+            .then(|| pipeline("cull_asset_hiz"));
         Some(Self {
             pipeline: pipeline("cull"),
             hiz_pipeline,
+            asset_hiz_pipeline,
         })
+    }
+
+    pub fn encode_asset_hiz(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &wgpu::Buffer,
+        view: (&wgpu::TextureView, [u32; 2]),
+        jobs: &[[u32; 12]],
+    ) -> Option<wgpu::Buffer> {
+        let (pyramid, size) = view;
+        let pipeline = self.asset_hiz_pipeline.as_ref()?;
+        let limits = device.limits();
+        let bytes = std::mem::size_of_val(jobs) as u64;
+        let groups = jobs.len().div_ceil(64) as u32;
+        if jobs.is_empty()
+            || jobs.len() > MAX_JOBS
+            || bytes > u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
+            || groups > limits.max_compute_workgroups_per_dimension
+        {
+            return None;
+        }
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("asset Hi-Z viewport"),
+            contents: bytemuck::cast_slice(&[size[0], size[1], 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("asset Hi-Z bounds and draws"),
+            contents: bytemuck::cast_slice(jobs),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let args = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("asset Hi-Z indirect args"),
+            size: jobs.len() as u64 * ARG_BYTES,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: args.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(pyramid),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: input.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+        drop(pass);
+        Some(args)
     }
 
     pub fn encode(
