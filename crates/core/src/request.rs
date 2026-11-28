@@ -79,7 +79,6 @@ pub enum RequestPreparation {
 pub struct PreparedRequest {
     edit: PreparedTransaction,
     receipt: Receipt,
-    prior: u64,
     document: DocumentId,
 }
 impl PreparedRequest {
@@ -193,11 +192,11 @@ impl Document {
         Ok(RequestPreparation::Pending(PreparedRequest {
             edit,
             receipt,
-            prior,
             document,
         }))
     }
     pub fn apply_request(&mut self, prepared: PreparedRequest) -> Result<u64, RequestError> {
+        let prior = prepared.receipt.sequence - 1;
         if self.id != Some(prepared.document) {
             return Err(RequestError::DocumentMismatch);
         }
@@ -207,11 +206,11 @@ impl Document {
             .get(&prepared.receipt.session)
             .copied()
             .unwrap_or(0)
-            != prepared.prior
+            != prior
         {
             return Err(RequestError::Expired);
         }
-        if prepared.prior == 0
+        if prior == 0
             && (self.ledger.sessions.len() - self.ledger.closed.len() >= 64
                 || self.ledger.sessions.len() >= MAX_SESSION_RECORDS)
         {

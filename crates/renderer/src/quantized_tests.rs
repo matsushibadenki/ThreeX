@@ -1,7 +1,7 @@
 use super::*;
 use threex_core::asset_pages::AssetManifest;
 
-fn device(timestamps: bool) -> (wgpu::Device, wgpu::Queue) {
+pub(super) fn device(timestamps: bool) -> (wgpu::Device, wgpu::Queue) {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -15,7 +15,7 @@ fn device(timestamps: bool) -> (wgpu::Device, wgpu::Queue) {
     .unwrap()
 }
 
-fn texture(renderer: &Renderer) -> wgpu::Texture {
+pub(super) fn texture(renderer: &Renderer) -> wgpu::Texture {
     renderer.device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -53,7 +53,7 @@ fn upload(
     renderer.complete_asset_page(doc, request, page.map_err(|_| PageFailure::InvalidPage))
 }
 
-fn draw(renderer: &mut Renderer, doc: &Document, texture: &wgpu::Texture) {
+pub(super) fn draw(renderer: &mut Renderer, doc: &Document, texture: &wgpu::Texture) {
     let mut vp = threex_core::identity();
     vp[0][0] = 0.75;
     vp[1][1] = 0.75;
@@ -68,7 +68,7 @@ fn draw(renderer: &mut Renderer, doc: &Document, texture: &wgpu::Texture) {
     );
 }
 
-fn pixels(renderer: &Renderer, texture: &wgpu::Texture) -> Vec<u8> {
+pub(super) fn pixels(renderer: &Renderer, texture: &wgpu::Texture) -> Vec<u8> {
     let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 64 * 256,

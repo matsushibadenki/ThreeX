@@ -98,6 +98,16 @@ pub struct LoadedDocument {
     pub journal_transactions: usize,
     pub discarded_journal_bytes: u64,
 }
+fn texture_sidecar_name(source: [u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut name = String::from("texture-");
+    for byte in source {
+        write!(name, "{byte:02x}").unwrap();
+    }
+    name.push_str(".rgba");
+    name
+}
+
 /// One directory per document. Final generations are immutable; .tmp files are never loaded.
 pub struct DocumentStore {
     root: PathBuf,
@@ -105,6 +115,10 @@ pub struct DocumentStore {
 impl DocumentStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { root: path.into() }
+    }
+    /// Immutable detail sidecar for a texture source stored in the checkpoint.
+    pub fn texture_path(&self, source: [u8; 32]) -> PathBuf {
+        self.root.join(texture_sidecar_name(source))
     }
     pub fn load(&self) -> Result<LoadedDocument, StorageError> {
         if self.root.join("autosave.txj").exists() {
@@ -317,9 +331,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
-    struct Temp(PathBuf);
+    pub(super) struct Temp(pub(super) PathBuf);
     impl Temp {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let p = std::env::temp_dir().join(format!(
                 "threex-storage-{}-{}",
                 std::process::id(),
@@ -468,15 +482,19 @@ mod tests {
         let receipt = store.save(&d).unwrap();
         let path = store.path(receipt.generation);
         let mut b = fs::read(&path).unwrap();
-        b[8..12].copy_from_slice(&8u32.to_le_bytes());
+        b[8..12].copy_from_slice(&10u32.to_le_bytes());
         fs::write(&path, &b).unwrap();
         assert!(matches!(
             store.load(),
-            Err(StorageError::Format(CheckpointError::UnsupportedVersion(8)))
+            Err(StorageError::Format(CheckpointError::UnsupportedVersion(
+                10
+            )))
         ));
         assert!(matches!(
             store.save(&d),
-            Err(StorageError::Format(CheckpointError::UnsupportedVersion(8)))
+            Err(StorageError::Format(CheckpointError::UnsupportedVersion(
+                10
+            )))
         ));
         assert_eq!(fs::read(path).unwrap(), b);
         let lock = OpenOptions::new()

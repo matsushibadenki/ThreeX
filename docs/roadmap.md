@@ -247,10 +247,13 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 - 🟢 [Done] THREEXA4のGPU直接描画と常駐容量削減。Metalで旧形式との画像照合、破損fallback、性能を検証（[測定結果](hierarchy-asset-format.md)）。
 - 🟢 [Done] RGBA8 mipページの上限付き読み込み、GPU常駐、粗いmipへのfallback。Metalで描画を検証し、全mip一括ロードと比較（[仕様と測定結果](texture-mip-streaming.md)）。
 - 🟢 [Done] Rust RendererのUV付きメッシュとマテリアルにmip streamingを接続。画面上の投影サイズに応じた詳細要求とテクスチャ間の共有予算を実装し、Metalで予算超過・破損時の描画を検証（[仕様と再現手順](texture-mip-streaming.md)）。
-- 🟠 [Next] UV付きマテリアルを永続Documentとネイティブホストの非同期ローダーに接続し、完了通知から再描画を要求する。
+- 🟢 [Done] UV付きマテリアルと粗いmipをDocument checkpoint v8に保存し、ネイティブworkerで詳細mipを非同期に読み込む。Metalで再起動、完了通知後の再描画、予算超過・破損時のフォールバックを検証（[保存仕様と再現手順](texture-mip-streaming.md)）。
+- 🟢 [Done] UV付きマテリアルの編集・インポートをDocumentのjournalとundo/redoに接続。保存前のプロセス中断、journal末尾の破損、再起動後の再送を検証（[編集仕様と再現手順](texture-mip-streaming.md)）。
+- 🟢 [Done] マテリアル・メッシュ単位の追加・置換・削除。全体置換がコマンド上限を超えるシーンで部分編集、Undo／Redo、journal復旧と再送重複排除を検証（[仕様と再現手順](texture-mip-streaming.md)）。
+- 🟢 [Done] 部分編集後も変更対象外のmip常駐・メッシュバッファを再利用する。MetalでGPUハンドルと描画結果を照合し、古い結果の拒否と予算・破損時のfallbackを検証（[仕様と再現手順](texture-mip-streaming.md)）。
 - 圧縮率だけでなく展開時間・一時メモリ・誤差・random access効率を比較して方式を選ぶ。
-- 計測frame時間に応じてscreen-space error・描画解像度・先読み量・frame当たりupload量を調整する。
-- 品質変更には上下限とhysteresisを設け、負荷変動でLOD／解像度が往復し続けないようにする。
+- 🟢 [Done] GPU timestampに応じたLOD誤差しきい値とmip読み込み量の4段階制御。Metalで交互負荷・持続負荷・回復・fallbackを検証（[仕様と再現手順](texture-mip-streaming.md)）。
+- 🟠 [Next] GPUフレーム時間に応じた描画解像度とgeometry先読み量の制御を追加する。
 - 操作中は応答性、停止後は詳細化を優先し、idle時は既存on-demand schedulerで描画を停止する。
 - 電池動作／低電力設定／長時間負荷で使う品質profileを用意し、機種名だけで固定品質を決めない。
 - Metal固有のheap等はwgpu経路の計測後に検討し、必須機能にせずportableなbuffer poolを維持する。

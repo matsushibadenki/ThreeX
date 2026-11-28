@@ -3,6 +3,7 @@ use crate::asset_loader::{
     ASSET_LOAD_CAPACITY, AssetLoadStatus, AssetLoaderStats, Completion, DiskSource, Loader,
     PageSource, Task,
 };
+use crate::texture_mips::{NativeMipBatch, NativeMipCompletion};
 use crate::{AutosaveDocument, DocumentStore, StorageError};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -15,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use threex_core::{DocumentError, Object};
+use threex_renderer::streaming::RequestBudget;
 const ROOT_METADATA_CAPACITY: usize = 8;
 const MAX_COMMAND: usize = 256 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,6 +293,7 @@ pub(crate) struct Message {
 pub(crate) enum Envelope {
     Client(Message),
     Asset(Completion),
+    Texture(NativeMipCompletion),
     Wake,
 }
 /// Window-independent client. Submission never waits for queue space or disk IO.
@@ -403,6 +406,15 @@ impl JournalWorker {
                         return;
                     }
                 };
+                let texture_root = store.root.clone();
+                let mip_loader =
+                    match crate::texture_mips::native_mip_loader(completion_sender.clone()) {
+                        Ok(loader) => loader,
+                        Err(e) => {
+                            let _ = ready.send(Err(StorageError::Io(e)));
+                            return;
+                        }
+                    };
                 let owner = match AutosaveDocument::open(store) {
                     Ok(d) => d,
                     Err(e) => {
@@ -420,6 +432,10 @@ impl JournalWorker {
                 };
                 let mut service = Service {
                     loader,
+                    mip_loader,
+                    texture_root,
+                    mip_batches: 0,
+                    mip_waiters: BTreeMap::new(),
                     load_tickets: threex_renderer::resource_handles::ResourcePool::new(
                         ASSET_LOAD_CAPACITY,
                     ),
@@ -491,8 +507,52 @@ struct LoadJob {
     cancelled: bool,
     streaming: Option<(
         threex_renderer::streaming::StreamingView,
-        Arc<Mutex<threex_renderer::streaming::RequestBudget>>,
+        Arc<Mutex<StreamingAllowance>>,
     )>,
+}
+struct StreamingAllowance {
+    base: RequestBudget,
+    remaining: RequestBudget,
+    detail_used: RequestBudget,
+}
+impl StreamingAllowance {
+    fn new(base: RequestBudget) -> Self {
+        Self {
+            base,
+            remaining: base,
+            detail_used: RequestBudget {
+                requests: 0,
+                visits: 0,
+                bytes: 0,
+            },
+        }
+    }
+
+    fn detail_budget(&self, cap: RequestBudget) -> RequestBudget {
+        RequestBudget {
+            requests: self
+                .remaining
+                .requests
+                .min(cap.requests.saturating_sub(self.detail_used.requests)),
+            visits: self
+                .remaining
+                .visits
+                .min(cap.visits.saturating_sub(self.detail_used.visits)),
+            bytes: self
+                .remaining
+                .bytes
+                .min(cap.bytes.saturating_sub(self.detail_used.bytes)),
+        }
+    }
+
+    fn charge_detail(&mut self, used: RequestBudget) {
+        self.remaining.requests -= used.requests;
+        self.remaining.visits -= used.visits;
+        self.remaining.bytes -= used.bytes;
+        self.detail_used.requests += used.requests;
+        self.detail_used.visits += used.visits;
+        self.detail_used.bytes += used.bytes;
+    }
 }
 #[derive(PartialEq)]
 struct StreamBatchKey {
@@ -519,6 +579,10 @@ struct Service {
     render_stamp: Option<threex_core::SceneStamp>,
     surfaces: threex_renderer::native::NativeSurfaces,
     owner: AutosaveDocument,
+    mip_loader: mpsc::SyncSender<NativeMipBatch>,
+    texture_root: std::path::PathBuf,
+    mip_batches: usize,
+    mip_waiters: BTreeMap<u64, threex_renderer::native::SurfaceHandle>,
     saved: Option<u64>,
     sync_groups: u64,
     highest: u64,
@@ -527,6 +591,86 @@ struct Service {
     config: WorkerConfig,
 }
 impl Service {
+    fn render(
+        &mut self,
+        request: &threex_renderer::native::SurfaceRequest,
+    ) -> Result<threex_renderer::native::FrameStatus, threex_renderer::native::SurfaceFailure> {
+        use threex_renderer::native::{FrameStatus, SurfaceOp};
+        let document = self.owner.document();
+        let target = request.handle;
+        if matches!(request.op, SurfaceOp::Draw { .. }) {
+            self.surfaces.sync_document_textures(target, document);
+        }
+        let status = self.surfaces.execute(document.scene(), request)?;
+        if status == FrameStatus::Detached {
+            self.mip_waiters.remove(&target.id);
+        }
+        if status == FrameStatus::Presented {
+            let requests: Vec<_> = self
+                .surfaces
+                .take_document_mips(target)
+                .into_iter()
+                .filter_map(|request| {
+                    let material = document.textures().materials.get(request.material)?;
+                    Some((
+                        request,
+                        self.texture_root
+                            .join(crate::texture_sidecar_name(material.source)),
+                        material.layout.clone(),
+                    ))
+                })
+                .collect();
+            if !requests.is_empty() {
+                let batch = NativeMipBatch { target, requests };
+                let submitted = if self.mip_batches >= 3 {
+                    Err(mpsc::TrySendError::Full(batch))
+                } else {
+                    self.mip_loader.try_send(batch)
+                };
+                match submitted {
+                    Ok(()) => self.mip_batches += 1,
+                    Err(error) => {
+                        let full = matches!(&error, mpsc::TrySendError::Full(_));
+                        let (mpsc::TrySendError::Full(batch)
+                        | mpsc::TrySendError::Disconnected(batch)) = error;
+                        for (request, _, _) in batch.requests {
+                            self.surfaces.complete_document_mip(
+                                target,
+                                document,
+                                request,
+                                Err(threex_core::texture_mips::MipError::Budget),
+                            );
+                        }
+                        if full {
+                            self.mip_waiters.insert(target.id, target);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(status)
+    }
+
+    fn complete_mips(&mut self, completion: NativeMipCompletion) {
+        self.mip_batches -= 1;
+        let mut changed = false;
+        for (request, page) in completion.pages {
+            changed |= self.surfaces.complete_document_mip(
+                completion.target,
+                self.owner.document(),
+                request,
+                page.as_deref().map_err(|&e| e),
+            );
+        }
+        if changed {
+            self.mip_waiters
+                .insert(completion.target.id, completion.target);
+        }
+        for target in std::mem::take(&mut self.mip_waiters).into_values() {
+            self.surfaces.asset_changed(target);
+        }
+    }
+
     fn load_asset(
         &mut self,
         target: threex_renderer::native::SurfaceHandle,
@@ -657,7 +801,7 @@ impl Service {
                     .as_ref()
                     .map(|(_, b)| b.clone())
             })
-            .unwrap_or_else(|| Arc::new(Mutex::new(budget)));
+            .unwrap_or_else(|| Arc::new(Mutex::new(StreamingAllowance::new(budget))));
         self.loader.reprioritize(|task| {
             if let Some(job) = self.loads.get(&task.ticket)
                 && job.target == target
@@ -718,7 +862,7 @@ impl Service {
             }
             let root_bytes = threex_core::asset_pages::MAX_PAGE_BYTES
                 + threex_core::hierarchy_asset::MAX_MANIFEST_BYTES as u64;
-            let remaining = *shared.lock().unwrap();
+            let remaining = shared.lock().unwrap().remaining;
             if !seen.insert(*entity) || remaining.requests == 0 || remaining.bytes < root_bytes {
                 continue;
             }
@@ -737,9 +881,9 @@ impl Service {
                 && let Some(job) = self.loads.get_mut(&ticket)
             {
                 job.streaming = Some((view, shared.clone()));
-                let mut remaining = shared.lock().unwrap();
-                remaining.requests -= 1;
-                remaining.bytes -= root_bytes;
+                let mut allowance = shared.lock().unwrap();
+                allowance.remaining.requests -= 1;
+                allowance.remaining.bytes -= root_bytes;
                 self.load_stats.streaming_reserved_bytes += root_bytes;
                 accepted += 1;
                 self.load_stats.streaming_reserved_requests += 1;
@@ -781,17 +925,27 @@ impl Service {
             if job.level == 0 && job.detail {
                 if let Some((view, budget)) = &job.streaming {
                     if let Some(model) = document.scene().world_transform(job.guard.entity()) {
-                        let mut remaining = budget.lock().unwrap();
-                        let before = remaining.bytes;
+                        let mut allowance = budget.lock().unwrap();
+                        let cap = self
+                            .surfaces
+                            .geometry_prefetch_budget(job.target, allowance.base);
+                        let before = allowance.detail_budget(cap);
+                        let mut remaining = before;
                         let plan = threex_renderer::streaming::plan(
                             &manifest,
                             &model,
                             *view,
                             &mut remaining,
                         );
-                        self.load_stats.streaming_reserved_bytes += before - remaining.bytes;
-                        self.load_stats.streaming_reserved_requests += plan.pages.len() as u64;
-                        self.load_stats.streaming_visits += plan.visited as u64;
+                        let used = RequestBudget {
+                            requests: before.requests - remaining.requests,
+                            visits: before.visits - remaining.visits,
+                            bytes: before.bytes - remaining.bytes,
+                        };
+                        allowance.charge_detail(used);
+                        self.load_stats.streaming_reserved_bytes += used.bytes;
+                        self.load_stats.streaming_reserved_requests += used.requests as u64;
+                        self.load_stats.streaming_visits += used.visits as u64;
                         job.remaining = plan.pages.into();
                     }
                 } else if let Some(h) = manifest.hierarchy() {
@@ -1053,7 +1207,10 @@ impl Service {
                 Ok(event) => event,
                 Err(mpsc::TryRecvError::Disconnected) => break,
                 Err(mpsc::TryRecvError::Empty) => {
-                    if self.closed.load(Ordering::Acquire) && self.loads.is_empty() {
+                    if self.closed.load(Ordering::Acquire)
+                        && self.loads.is_empty()
+                        && self.mip_batches == 0
+                    {
                         break;
                     }
                     match receiver.recv() {
@@ -1074,6 +1231,7 @@ impl Service {
                 match event {
                     Envelope::Wake => (),
                     Envelope::Asset(completion) => self.complete_load(completion),
+                    Envelope::Texture(completion) => self.complete_mips(completion),
                     Envelope::Client(first) => {
                         let mut chunk = VecDeque::from([first]);
                         while matches!(events.front(), Some(Envelope::Client(_))) {
@@ -1104,9 +1262,7 @@ impl Service {
             }
             let result = match &message.request.action {
                 WorkerAction::Render(request) => Ok(WorkerOutcome::Rendered {
-                    result: self
-                        .surfaces
-                        .execute(self.owner.document().scene(), request),
+                    result: self.render(request),
                     state: self.state(),
                 }),
                 WorkerAction::InspectSession { session_id } => Ok(WorkerOutcome::Session {

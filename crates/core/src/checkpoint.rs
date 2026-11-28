@@ -11,7 +11,7 @@ pub enum CheckpointError {
     InvalidScene(String),
 }
 const MAGIC: &[u8; 8] = b"THREEXD\0";
-const VERSION: u32 = 7;
+const VERSION: u32 = 9;
 pub const MAX_CHECKPOINT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_HISTORY: usize = 8 * 1024 * 1024;
 const MAX_COMMAND: usize = 256 * 1024;
@@ -27,7 +27,7 @@ fn checksum(bytes: &[u8]) -> u32 {
     !crc
 }
 impl Document {
-    /// Version 7: persistent asset references; v1–6 remain readable.
+    /// Version 9 supports individual texture edits in history. Older checkpoints remain readable.
     /// No GPU indices, renderer stamps or OS handles are persisted.
     pub fn checkpoint(&self) -> Result<Vec<u8>, CheckpointError> {
         if self.scene.len() > MAX_OBJECTS
@@ -39,7 +39,29 @@ impl Document {
         }
         let mut b = Vec::new();
         b.extend(MAGIC);
-        b.extend(VERSION.to_le_bytes());
+        let command_version = self
+            .undo
+            .iter()
+            .chain(&self.redo)
+            .flat_map(|edit| [&edit.forward, &edit.inverse])
+            .chain(self.ledger.receipts.iter().map(|receipt| &receipt.commands))
+            .map(|command| {
+                if command.starts_with(TEXTURE_DELTA) {
+                    9u32
+                } else if command.starts_with(TEXTURE_COMMAND) {
+                    8
+                } else {
+                    7
+                }
+            })
+            .max()
+            .unwrap_or(7);
+        let version = command_version.max(if self.textures.materials.is_empty() {
+            7
+        } else {
+            8
+        });
+        b.extend(version.to_le_bytes());
         for v in [
             self.revision(),
             self.history_limit as u64,
@@ -87,11 +109,14 @@ impl Document {
             .filter_map(|(id, o)| o.asset.map(|a| (id, a)))
             .collect();
         // Omit the extension for an asset-free document, retaining legacy payload layout.
-        if !assets.is_empty() {
+        if version >= 8 || !assets.is_empty() {
             b.extend((assets.len() as u64).to_le_bytes());
             for (id, asset) in assets {
                 b.extend(crate::asset_command(id, Some(asset)));
             }
+        }
+        if version >= 8 {
+            encode_textures(&self.textures, &mut b);
         }
         if b.len() + 4 > MAX_CHECKPOINT_BYTES {
             return Err(CheckpointError::TooLarge);
@@ -303,7 +328,7 @@ impl Document {
         }
         if version >= 7 && r.at < r.bytes.len() {
             let count = r.size(MAX_OBJECTS)?;
-            if count == 0 {
+            if count == 0 && version < 8 {
                 return Err(CheckpointError::Corrupt);
             }
             let records = r.take(count.checked_mul(64).ok_or(CheckpointError::TooLarge)?)?;
@@ -322,52 +347,293 @@ impl Document {
             document.scene.revision = revision;
             initial.extend(records);
         }
+        if version >= 8 {
+            let textures = decode_textures(&mut r)?;
+            textures.validate().map_err(|_| CheckpointError::Corrupt)?;
+            document.textures = std::sync::Arc::new(textures);
+        }
         if r.at != r.bytes.len() {
             return Err(CheckpointError::Corrupt);
         }
         // Validate both stacks against real Scene semantics before accepting history.
         let current = document.snapshot().objects;
+        let mut textures = document.textures.clone();
         let mut check = Scene::default();
         check
             .apply(&initial)
             .map_err(CheckpointError::InvalidScene)?;
         for e in document.undo.iter().rev() {
-            check
-                .apply(&e.inverse)
-                .map_err(CheckpointError::InvalidScene)?;
+            apply_history_command(version, &mut check, &mut textures, &e.inverse)?;
         }
         for e in &document.undo {
-            check
-                .apply(&e.forward)
-                .map_err(CheckpointError::InvalidScene)?;
+            apply_history_command(version, &mut check, &mut textures, &e.forward)?;
         }
         if check
             .objects()
             .collect::<std::collections::BTreeMap<_, _>>()
             != current
+            || textures != document.textures
         {
             return Err(CheckpointError::Corrupt);
         }
         for e in document.redo.iter().rev() {
-            check
-                .apply(&e.forward)
-                .map_err(CheckpointError::InvalidScene)?;
+            apply_history_command(version, &mut check, &mut textures, &e.forward)?;
         }
         for e in &document.redo {
-            check
-                .apply(&e.inverse)
-                .map_err(CheckpointError::InvalidScene)?;
+            apply_history_command(version, &mut check, &mut textures, &e.inverse)?;
         }
         if check
             .objects()
             .collect::<std::collections::BTreeMap<_, _>>()
             != current
+            || textures != document.textures
         {
             return Err(CheckpointError::Corrupt);
         }
         Ok(document)
     }
 }
+const TEXTURE_COMMAND: &[u8; 8] = b"TXMIP1\0\0";
+
+pub(crate) fn is_texture_command(bytes: &[u8]) -> bool {
+    bytes.starts_with(TEXTURE_COMMAND) || bytes.starts_with(TEXTURE_DELTA)
+}
+
+const TEXTURE_DELTA: &[u8; 8] = b"TXMIP2\0\0";
+
+pub(crate) fn resolve_texture_edit(
+    command: &[u8],
+    current: &crate::texture_mips::TextureScene,
+    inverse: bool,
+) -> Result<(crate::texture_mips::TextureScene, Vec<u8>), CheckpointError> {
+    if !command.starts_with(TEXTURE_DELTA) {
+        let next = decode_texture_command(command)?;
+        return Ok((
+            next,
+            if inverse {
+                encode_texture_command(current)
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    use crate::texture_mips::TextureEdit::*;
+    if !command.len().is_multiple_of(64) {
+        return Err(CheckpointError::Corrupt);
+    }
+    let mut r = Reader {
+        bytes: command,
+        at: TEXTURE_DELTA.len(),
+    };
+    let op = r.take(1)?[0];
+    let index = r.size(4096)?;
+    let mut payload = decode_textures(&mut r)?;
+    let edit = match (op, payload.materials.len(), payload.meshes.len()) {
+        (1, 1, 0) => InsertMaterial(index, payload.materials.pop().unwrap()),
+        (2, 1, 0) => ReplaceMaterial(index, payload.materials.pop().unwrap()),
+        (3, 0, 0) => RemoveMaterial(index),
+        (4, 0, 1) => InsertMesh(index, payload.meshes.pop().unwrap()),
+        (5, 0, 1) => ReplaceMesh(index, payload.meshes.pop().unwrap()),
+        (6, 0, 0) => RemoveMesh(index),
+        _ => return Err(CheckpointError::Corrupt),
+    };
+    validate_texture_padding(&r)?;
+    let mut next = current.clone();
+    let undo = edit
+        .apply(&mut next)
+        .map_err(|_| CheckpointError::Corrupt)?;
+    Ok((next, if inverse { undo.command() } else { Vec::new() }))
+}
+
+pub(crate) fn encode_texture_delta(edit: &crate::texture_mips::TextureEdit) -> Vec<u8> {
+    use crate::texture_mips::{TextureEdit::*, TextureScene};
+    let mut payload = TextureScene::default();
+    let (op, index) = match edit {
+        InsertMaterial(i, m) | ReplaceMaterial(i, m) => {
+            payload.materials.push(m.clone());
+            (
+                if matches!(edit, InsertMaterial(..)) {
+                    1
+                } else {
+                    2
+                },
+                *i,
+            )
+        }
+        RemoveMaterial(i) => (3, *i),
+        InsertMesh(i, mesh) | ReplaceMesh(i, mesh) => {
+            payload.meshes.push(mesh.clone());
+            (if matches!(edit, InsertMesh(..)) { 4 } else { 5 }, *i)
+        }
+        RemoveMesh(i) => (6, *i),
+    };
+    let mut bytes = TEXTURE_DELTA.to_vec();
+    bytes.push(op);
+    bytes.extend((index as u64).to_le_bytes());
+    encode_textures(&payload, &mut bytes);
+    bytes.resize(bytes.len().next_multiple_of(64), 0);
+    bytes
+}
+
+fn validate_texture_padding(r: &Reader<'_>) -> Result<(), CheckpointError> {
+    let padding = &r.bytes[r.at..];
+    if padding.len() >= 64 || padding.iter().any(|&byte| byte != 0) {
+        return Err(CheckpointError::Corrupt);
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_texture_command(
+    bytes: &[u8],
+) -> Result<crate::texture_mips::TextureScene, CheckpointError> {
+    if !bytes.len().is_multiple_of(64) {
+        return Err(CheckpointError::Corrupt);
+    }
+    let mut r = Reader {
+        bytes,
+        at: TEXTURE_COMMAND.len(),
+    };
+    let scene = decode_textures(&mut r)?;
+    scene.validate().map_err(|_| CheckpointError::Corrupt)?;
+    validate_texture_padding(&r)?;
+    Ok(scene)
+}
+
+pub(crate) fn encode_texture_command(scene: &crate::texture_mips::TextureScene) -> Vec<u8> {
+    let mut bytes = TEXTURE_COMMAND.to_vec();
+    encode_textures(scene, &mut bytes);
+    bytes.resize(bytes.len().next_multiple_of(64), 0);
+    bytes
+}
+
+fn apply_history_command(
+    version: u32,
+    scene: &mut Scene,
+    textures: &mut std::sync::Arc<crate::texture_mips::TextureScene>,
+    command: &[u8],
+) -> Result<(), CheckpointError> {
+    if version >= 8 && is_texture_command(command) {
+        if version < 9 && command.starts_with(TEXTURE_DELTA) {
+            return Err(CheckpointError::Corrupt);
+        }
+        *textures = std::sync::Arc::new(resolve_texture_edit(command, textures, false)?.0);
+        Ok(())
+    } else {
+        scene.apply(command).map_err(CheckpointError::InvalidScene)
+    }
+}
+
+pub(crate) fn encode_textures(scene: &crate::texture_mips::TextureScene, out: &mut Vec<u8>) {
+    fn word(out: &mut Vec<u8>, value: usize) {
+        out.extend((value as u64).to_le_bytes());
+    }
+    word(out, scene.materials.len());
+    for material in &scene.materials {
+        out.extend(material.source);
+        out.extend(
+            material
+                .layout
+                .size(0)
+                .unwrap()
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
+        word(out, material.layout.count());
+        for level in 0..material.layout.count() {
+            let entry = material.layout.descriptor(level).unwrap();
+            out.extend(entry.offset.to_le_bytes());
+            out.extend(entry.hash);
+        }
+        word(out, material.coarse.len());
+        out.extend(&material.coarse);
+    }
+    word(out, scene.meshes.len());
+    for mesh in &scene.meshes {
+        word(out, mesh.material);
+        word(out, mesh.vertices.len());
+        word(out, mesh.indices.len());
+        for vertex in mesh.vertices.iter() {
+            for value in vertex.position.into_iter().chain(vertex.uv) {
+                out.extend((if value == 0. { 0. } else { value }).to_le_bytes());
+            }
+        }
+        for index in mesh.indices.iter() {
+            out.extend(index.to_le_bytes());
+        }
+    }
+}
+
+fn decode_textures(
+    r: &mut Reader<'_>,
+) -> Result<crate::texture_mips::TextureScene, CheckpointError> {
+    use crate::texture_mips::*;
+    let start = r.at;
+    let count = r.size(256)?;
+    let mut scene = TextureScene::default();
+    for _ in 0..count {
+        let source = r.take(32)?.try_into().unwrap();
+        let size = [r.u32()?, r.u32()?];
+        let levels = r.size(MAX_MIPS)?;
+        let mut entries = Vec::with_capacity(levels);
+        for _ in 0..levels {
+            entries.push(MipDescriptor {
+                offset: r.u64()?,
+                hash: r.take(32)?.try_into().unwrap(),
+            });
+        }
+        let layout =
+            MipLayout::new(size, &entries, u64::MAX).map_err(|_| CheckpointError::Corrupt)?;
+        let bytes = r.size(MAX_MIP_BYTES as usize)?;
+        let coarse = r.take(bytes)?;
+        if r.at - start > 17 << 20 {
+            return Err(CheckpointError::TooLarge);
+        }
+        scene.materials.push(std::sync::Arc::new(TextureMaterial {
+            source,
+            layout,
+            coarse: coarse.to_vec(),
+        }));
+    }
+    let meshes = r.size(4096)?;
+    for _ in 0..meshes {
+        let material = r.size(256)?;
+        let vertices = r.size((16 << 20) / 20)?;
+        let indices = r.size((16 << 20) / 4)?;
+        let verts = r.take(vertices * 20)?;
+        let inds = r.take(indices * 4)?;
+        if r.at - start > 17 << 20 {
+            return Err(CheckpointError::TooLarge);
+        }
+        let vertices = verts
+            .as_chunks::<20>()
+            .0
+            .iter()
+            .map(|v| {
+                let a: [f32; 5] = std::array::from_fn(|i| {
+                    f32::from_le_bytes(v[i * 4..i * 4 + 4].try_into().unwrap())
+                });
+                TexturedVertex {
+                    position: [a[0], a[1], a[2]],
+                    uv: [a[3], a[4]],
+                }
+            })
+            .collect();
+        let indices = inds
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        scene.meshes.push(std::sync::Arc::new(TexturedMesh {
+            material,
+            vertices,
+            indices,
+        }));
+    }
+    Ok(scene)
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -381,6 +647,9 @@ impl<'a> Reader<'a> {
             .ok_or(CheckpointError::Corrupt)?;
         self.at = end;
         Ok(b)
+    }
+    fn u32(&mut self) -> Result<u32, CheckpointError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
     fn u64(&mut self) -> Result<u64, CheckpointError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
@@ -477,7 +746,7 @@ mod tests {
         ));
         // Inverse starts after header + object + two lengths + forward (64 bytes).
         let mut b = original;
-        b[204..208].copy_from_slice(&99u32.to_le_bytes());
+        b[204..208].copy_from_slice(&910u32.to_le_bytes());
         seal(&mut b);
         assert!(matches!(
             Document::from_checkpoint(&b),
@@ -498,10 +767,10 @@ mod tests {
             Err(CheckpointError::Corrupt)
         ));
         let mut b = bytes.clone();
-        b[8..12].copy_from_slice(&8u32.to_le_bytes());
+        b[8..12].copy_from_slice(&10u32.to_le_bytes());
         assert!(matches!(
             Document::from_checkpoint(&b),
-            Err(CheckpointError::UnsupportedVersion(8))
+            Err(CheckpointError::UnsupportedVersion(10))
         ));
         let mut b = bytes.clone();
         b[36..44].copy_from_slice(&u64::MAX.to_le_bytes());

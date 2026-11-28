@@ -18,7 +18,11 @@ impl fmt::Display for ContentHash {
         Ok(())
     }
 }
-fn hash_objects(count: usize, objects: impl Iterator<Item = (u32, Object)>) -> ContentHash {
+fn hash_objects(
+    count: usize,
+    objects: impl Iterator<Item = (u32, Object)>,
+    textures: &crate::texture_mips::TextureScene,
+) -> ContentHash {
     let mut hash = Sha256::new();
     hash.update(b"THREEX-CONTENT\0");
     hash.update(CONTENT_HASH_VERSION.to_le_bytes());
@@ -45,12 +49,18 @@ fn hash_objects(count: usize, objects: impl Iterator<Item = (u32, Object)>) -> C
             hash.update(asset.hash());
         }
     }
+    if !textures.materials.is_empty() {
+        hash.update(b"THREEX-TEXTURES\0");
+        let mut encoded = Vec::new();
+        crate::checkpoint::encode_textures(textures, &mut encoded);
+        hash.update(encoded);
+    }
     ContentHash(hash.finalize().into())
 }
 impl Document {
     /// O(objects), streaming SHA-256 of current authoring state, excluding identity/history/receipts.
     pub fn content_hash(&self) -> ContentHash {
-        hash_objects(self.scene.len(), self.scene.objects())
+        hash_objects(self.scene.len(), self.scene.objects(), &self.textures)
     }
 }
 impl DocumentSnapshot {
@@ -59,6 +69,7 @@ impl DocumentSnapshot {
         hash_objects(
             self.objects.len(),
             self.objects.iter().map(|(&id, &object)| (id, object)),
+            &self.textures,
         )
     }
 }
@@ -147,6 +158,7 @@ mod tests {
     #[test]
     fn populated_canonical_golden_vector() {
         let snapshot = DocumentSnapshot {
+            textures: Default::default(),
             revision: 99,
             objects: std::collections::BTreeMap::from([(7, Object::default())]),
         };

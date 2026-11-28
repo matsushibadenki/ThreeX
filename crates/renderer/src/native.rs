@@ -1,6 +1,6 @@
 //! Native targets remain in Rust. The worker borrows its authoritative Scene only for a frame.
-use crate::Renderer;
 use crate::asset_pages::{PageAdmission, PageFailure};
+use crate::{Renderer, textured_scene::NativeMipRequest};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -8,6 +8,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
+use threex_core::texture_mips::MipError;
 use threex_core::{
     Document, Scene,
     asset_pages::{AssetManifest, ValidatedPage},
@@ -105,7 +106,26 @@ pub trait SurfaceBackend: Send {
         Err(SurfaceFailure::Unavailable)
     }
 
+    fn sync_document_textures(&mut self, _document: &Document) {}
+    fn take_document_mips(&mut self) -> Vec<NativeMipRequest> {
+        Vec::new()
+    }
+    fn complete_document_mip(
+        &mut self,
+        _document: &Document,
+        _request: NativeMipRequest,
+        _bytes: Result<&[u8], MipError>,
+    ) -> bool {
+        false
+    }
+
     fn configure(&mut self, width: u32, height: u32) -> Result<(), SurfaceFailure>;
+    fn geometry_prefetch_budget(
+        &self,
+        base: crate::streaming::RequestBudget,
+    ) -> crate::streaming::RequestBudget {
+        base
+    }
     fn draw(&mut self, scene: &Scene, camera: &[f32; 16]) -> Result<(), AcquireFailure>;
 }
 struct Target {
@@ -312,6 +332,22 @@ impl NativeSurfaces {
         result
     }
 
+    pub fn geometry_prefetch_budget(
+        &self,
+        handle: SurfaceHandle,
+        base: crate::streaming::RequestBudget,
+    ) -> crate::streaming::RequestBudget {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|targets| {
+                let target = targets.entries.get(&handle.id)?;
+                (target.generation == handle.generation)
+                    .then(|| target.backend.geometry_prefetch_budget(base))
+            })
+            .unwrap_or(base)
+    }
+
     pub fn size(&self, handle: SurfaceHandle) -> Result<(u32, u32), SurfaceFailure> {
         let targets = self.0.lock().map_err(|_| SurfaceFailure::Poisoned)?;
         targets
@@ -378,6 +414,47 @@ impl NativeSurfaces {
         targets.next = generation;
         Ok(SurfaceHandle { id, generation })
     }
+    pub fn sync_document_textures(&self, handle: SurfaceHandle, document: &Document) {
+        if let Ok(mut targets) = self.0.lock()
+            && let Some(target) = targets
+                .entries
+                .get_mut(&handle.id)
+                .filter(|t| t.generation == handle.generation)
+        {
+            target.backend.sync_document_textures(document);
+        }
+    }
+
+    pub fn take_document_mips(&self, handle: SurfaceHandle) -> Vec<NativeMipRequest> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut targets| {
+                targets
+                    .entries
+                    .get_mut(&handle.id)
+                    .filter(|t| t.generation == handle.generation)
+                    .map(|t| t.backend.take_document_mips())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn complete_document_mip(
+        &self,
+        handle: SurfaceHandle,
+        document: &Document,
+        request: NativeMipRequest,
+        bytes: Result<&[u8], MipError>,
+    ) -> bool {
+        self.0.lock().ok().is_some_and(|mut targets| {
+            targets
+                .entries
+                .get_mut(&handle.id)
+                .filter(|t| t.generation == handle.generation)
+                .is_some_and(|t| t.backend.complete_document_mip(document, request, bytes))
+        })
+    }
+
     pub fn execute(
         &self,
         scene: &Scene,
@@ -562,7 +639,8 @@ impl WgpuSurface {
                 Ordering::Release,
             );
         }));
-        let renderer = Renderer::new(device, queue, format);
+        let mut renderer = Renderer::new(device, queue, format);
+        renderer.set_adaptive_quality(Some(std::time::Duration::from_nanos(16_666_667)));
         if fault.load(Ordering::Acquire) != 0 {
             return Err(SurfaceFailure::Unavailable);
         }
@@ -612,6 +690,29 @@ fn submitted_asset_work(
 }
 
 impl SurfaceBackend for WgpuSurface {
+    fn geometry_prefetch_budget(
+        &self,
+        base: crate::streaming::RequestBudget,
+    ) -> crate::streaming::RequestBudget {
+        self.renderer.geometry_prefetch_budget(base)
+    }
+
+    fn sync_document_textures(&mut self, document: &Document) {
+        self.renderer.sync_document_textures(document);
+    }
+    fn take_document_mips(&mut self) -> Vec<NativeMipRequest> {
+        self.renderer.take_document_mips()
+    }
+    fn complete_document_mip(
+        &mut self,
+        document: &Document,
+        request: NativeMipRequest,
+        bytes: Result<&[u8], MipError>,
+    ) -> bool {
+        self.renderer
+            .complete_document_mip(document, request, bytes)
+    }
+
     fn asset_retirement(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
         Some(submitted_asset_work(&self.renderer, self.lost.clone()))
     }

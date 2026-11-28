@@ -7,6 +7,7 @@ pub use draw_budget::{DrawCost, ViewDrawBudget, ViewDrawStats};
 mod spatial;
 use cpu_lod::{CpuLodPlanner, CpuLodPolicy, CpuLodStats, InvalidLodPolicy, LodView};
 pub use cut_cache::CutCacheStats;
+mod adaptive_quality;
 pub mod asset_pages;
 pub mod batching;
 mod cluster_lod;
@@ -17,6 +18,7 @@ mod gpu_timing;
 mod hiz;
 #[cfg(test)]
 mod quantized_tests;
+mod render_scale;
 pub use gpu_timing::{FEATURES as GPU_TIMING_FEATURES, GpuFrameTiming};
 pub mod mesh_resources;
 pub mod resource_handles;
@@ -78,6 +80,7 @@ use wgpu::util::DeviceExt;
 pub mod textured_scene;
 
 pub struct Renderer {
+    document_textures: Option<textured_scene::DocumentTextures>,
     format: wgpu::TextureFormat,
     textured: Option<textured_scene::TexturedScene>,
     pub device: wgpu::Device,
@@ -113,6 +116,10 @@ pub struct Renderer {
     hiz: Option<hiz::HiZ>,
     hiz_enabled: bool,
     gpu_timing: Option<gpu_timing::GpuTiming>,
+    gpu_timing_requested: bool,
+    latest_gpu_timing: Option<GpuFrameTiming>,
+    adaptive_quality: Option<adaptive_quality::AdaptiveQuality>,
+    render_scale: Option<render_scale::RenderScale>,
     cluster_lod: Option<cluster_lod::ClusterLod>,
     gather_plans: gather::PlanCache,
     instances: wgpu::Buffer,
@@ -239,6 +246,7 @@ impl Renderer {
         Self {
             format,
             textured: None,
+            document_textures: None,
             device,
             queue,
             pipeline,
@@ -272,6 +280,10 @@ impl Renderer {
             hiz,
             hiz_enabled: false,
             gpu_timing: None,
+            gpu_timing_requested: false,
+            latest_gpu_timing: None,
+            adaptive_quality: None,
+            render_scale: None,
             cluster_lod,
             gather_plans: Default::default(),
             instances,
@@ -612,17 +624,69 @@ impl Renderer {
 
     /// Starts opt-in GPU stage timing if pass timestamps were enabled on the device.
     pub fn set_gpu_timing(&mut self, enabled: bool) -> bool {
-        if !enabled {
+        self.gpu_timing_requested = enabled && self.ensure_gpu_timing();
+        self.latest_gpu_timing = None;
+        if !self.gpu_timing_requested && self.adaptive_quality.is_none() {
             self.gpu_timing = None;
-        } else if self.gpu_timing.is_none() {
+        }
+        self.gpu_timing_requested
+    }
+
+    fn ensure_gpu_timing(&mut self) -> bool {
+        if self.gpu_timing.is_none() {
             self.gpu_timing = gpu_timing::GpuTiming::new(&self.device);
         }
         self.gpu_timing.is_some()
     }
 
-    /// Polls one pending sample without waiting. Frames during readback skip profiling.
+    /// Targets measured GPU render work. None disables the controller and restores base settings.
+    /// Returns false when disabled or when the device cannot provide timestamp samples.
+    pub fn set_adaptive_quality(&mut self, target: Option<std::time::Duration>) -> bool {
+        self.adaptive_quality = target
+            .filter(|target| !target.is_zero() && self.ensure_gpu_timing())
+            .map(adaptive_quality::AdaptiveQuality::new);
+        if self.adaptive_quality.is_none() && !self.gpu_timing_requested {
+            self.gpu_timing = None;
+        }
+        self.adaptive_quality.is_some()
+    }
+
+    fn quality_step(&self) -> adaptive_quality::QualityStep {
+        self.adaptive_quality
+            .as_ref()
+            .map_or(Default::default(), |quality| quality.step())
+    }
+
+    /// Limit optional geometry detail prefetch. Root bootstrap uses its original allowance.
+    pub fn geometry_prefetch_budget(
+        &self,
+        base: streaming::RequestBudget,
+    ) -> streaming::RequestBudget {
+        self.quality_step().geometry_prefetch(base)
+    }
+
+    fn poll_gpu_timing(&mut self) {
+        if let Some(timing) = self
+            .gpu_timing
+            .as_mut()
+            .and_then(|gpu| gpu.take(&self.device, &self.queue))
+        {
+            if let Some(quality) = &mut self.adaptive_quality {
+                quality.observe(timing);
+            }
+            if self.gpu_timing_requested {
+                self.latest_gpu_timing = Some(timing);
+            }
+        }
+    }
+
+    /// Polls the latest sample without waiting. Frames during readback skip profiling.
     pub fn take_gpu_timing(&mut self) -> Option<GpuFrameTiming> {
-        self.gpu_timing.as_mut()?.take(&self.device, &self.queue)
+        if !self.gpu_timing_requested {
+            return None;
+        }
+        self.poll_gpu_timing();
+        self.latest_gpu_timing.take()
     }
 
     /// Enables the optional UV mesh layer in the same color and depth pass.
@@ -647,8 +711,36 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
+        if self.adaptive_quality.is_some() {
+            self.poll_gpu_timing();
+        }
+        let quality = self.quality_step();
+        let [draw_width, draw_height] = quality.render_size(width, height);
+        let scaled = [draw_width, draw_height] != [width, height];
+        let scaled_view = if scaled {
+            Some(
+                self.render_scale
+                    .get_or_insert_with(|| {
+                        render_scale::RenderScale::new(&self.device, self.format)
+                    })
+                    .prepare(&self.device, self.format, [draw_width, draw_height])
+                    .clone(),
+            )
+        } else {
+            if let Some(scale) = &mut self.render_scale {
+                scale.release_image();
+            }
+            None
+        };
+        let color_target = scaled_view.as_ref().unwrap_or(target);
+        let (width, height) = (draw_width, draw_height);
+        let lod_policy = CpuLodPolicy {
+            max_error_pixels: (self.cpu_lod_policy.max_error_pixels * quality.lod_multiplier())
+                .min(f32::MAX),
+            ..self.cpu_lod_policy
+        };
         if let Some(layer) = &mut self.textured {
-            layer.prepare(&self.device, vp, width, height);
+            layer.prepare(&self.device, vp, width, height, quality);
         }
         let storage = if self.gather.is_some() || self.frustum.is_some() {
             wgpu::BufferUsages::STORAGE
@@ -772,7 +864,7 @@ impl Renderer {
                 vp: *vp,
                 width,
                 height,
-                policy: self.cpu_lod_policy,
+                policy: lod_policy,
             },
             |r| &self.asset_manifests[&r].0,
         );
@@ -816,7 +908,7 @@ impl Renderer {
                     vp: *vp,
                     size: [width, height],
                     model,
-                    policy: self.cpu_lod_policy,
+                    policy: lod_policy,
                     root: draw.want_detail,
                     budget,
                 };
@@ -1143,7 +1235,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("opaque"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: color_target,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -1258,6 +1350,13 @@ impl Renderer {
                     self.gpu_timing.as_ref(),
                 );
             hiz.remember(stamp, vp, viewport, depth_key, hiz_built);
+        }
+        if scaled {
+            self.render_scale.as_ref().unwrap().present(
+                &mut encoder,
+                target,
+                self.gpu_timing.as_ref(),
+            );
         }
         self.queue.submit([encoder.finish()]);
         if let Some(timing) = &mut self.gpu_timing {

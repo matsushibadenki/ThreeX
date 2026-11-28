@@ -1,16 +1,14 @@
 //! Opaque, world-space scene meshes with explicitly authored UVs.
-use std::collections::BTreeMap;
-use threex_core::texture_mips::{MipError, MipLayout};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Weak},
+};
+use threex_core::texture_mips::{MipError, MipLayout, TextureMaterial, TextureScene};
 use wgpu::util::DeviceExt;
 
 use crate::texture_mips::TextureMips;
 
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-#[repr(C)]
-pub struct TexturedVertex {
-    pub position: [f32; 3],
-    pub uv: [f32; 2],
-}
+pub use threex_core::texture_mips::TexturedVertex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MipRequest {
@@ -196,6 +194,10 @@ impl TexturedScene {
 
     pub fn remove_material(&mut self, material: u64) {
         self.meshes.retain(|_, mesh| mesh.material != material);
+        self.unregister_texture(material);
+    }
+
+    fn unregister_texture(&mut self, material: u64) {
         self.requests.retain(|request| request.texture != material);
         self.materials.remove(&material);
     }
@@ -331,7 +333,9 @@ impl TexturedScene {
         vp: &[f32; 16],
         width: u32,
         height: u32,
+        quality: crate::adaptive_quality::QualityStep,
     ) {
+        let read_limit = quality.mip_read_limit(self.read_limit);
         let mut pixels = BTreeMap::<u64, f32>::new();
         for mesh in self.meshes.values() {
             let size = screen_extent(mesh.bounds, vp, width, height) / mesh.uv_span.max(0.001);
@@ -353,7 +357,7 @@ impl TexturedScene {
                 let bytes = m.layout.bytes(level).unwrap();
                 let dimensions = m.layout.size(level).unwrap();
                 if bytes <= available
-                    && (bytes <= self.read_limit || m.mips.select(level).unwrap().0 == level)
+                    && (bytes <= read_limit || m.mips.select(level).unwrap().0 == level)
                     && m.failed & (1 << level) == 0
                     && dimensions.into_iter().max().unwrap()
                         <= device.limits().max_texture_dimension_2d
@@ -364,7 +368,7 @@ impl TexturedScene {
                 }
             }
         }
-        let mut read = self.read_limit;
+        let mut read = read_limit;
         for m in self.materials.values_mut() {
             for level in 0..m.layout.count() - 1 {
                 if level != m.desired && m.mips.evict_detail(level) {
@@ -467,4 +471,571 @@ fn screen_extent(bounds: [[f32; 3]; 2], vp: &[f32; 16], width: u32, height: u32)
         (hi - lo) * 0.5
     };
     (span(0) * width as f32).max(span(1) * height as f32)
+}
+
+/// Route an immutable document page request back to the renderer-issued token.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeMipRequest {
+    pub material: usize,
+    pub page: MipRequest,
+}
+
+struct MaterialRegistration {
+    source: Weak<TextureMaterial>,
+    index: usize,
+}
+
+struct MeshRegistration {
+    vertices: Weak<[TexturedVertex]>,
+    indices: Weak<[u32]>,
+}
+
+pub(crate) struct DocumentTextures {
+    scene: Weak<TextureScene>,
+    materials: BTreeMap<u64, MaterialRegistration>,
+    meshes: BTreeMap<u64, MeshRegistration>,
+}
+
+fn allocation_key<T>(ptr: *const [T]) -> usize {
+    ptr.cast::<T>() as usize
+}
+
+impl crate::Renderer {
+    pub fn sync_document_textures(&mut self, document: &threex_core::Document) {
+        let scene = document.textures();
+        if self
+            .document_textures
+            .as_ref()
+            .is_some_and(|old| old.scene.as_ptr() == Arc::as_ptr(scene))
+        {
+            return;
+        }
+
+        let mut next = DocumentTextures {
+            scene: Arc::downgrade(scene),
+            materials: BTreeMap::new(),
+            meshes: BTreeMap::new(),
+        };
+        let old = self.document_textures.take();
+        if scene.materials.is_empty() && self.textured.is_none() {
+            self.document_textures = Some(next);
+            return;
+        }
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let layer = self.textured_scene();
+
+        // Weak keys keep the old allocation addresses reserved even when the Document
+        // has already dropped the last strong reference to an edited entry.
+        let mut old_materials = BTreeMap::<_, VecDeque<_>>::new();
+        let mut old_meshes = BTreeMap::<_, VecDeque<_>>::new();
+        if let Some(old) = &old {
+            for (&id, material) in &old.materials {
+                if layer.materials.contains_key(&id) {
+                    old_materials
+                        .entry(material.source.as_ptr() as usize)
+                        .or_default()
+                        .push_back(id);
+                }
+            }
+            for (&id, mesh) in &old.meshes {
+                if layer.meshes.contains_key(&id) {
+                    let key = (
+                        allocation_key(mesh.vertices.as_ptr()),
+                        allocation_key(mesh.indices.as_ptr()),
+                    );
+                    old_meshes.entry(key).or_default().push_back(id);
+                }
+            }
+        }
+        let mut ids: Vec<_> = scene
+            .materials
+            .iter()
+            .map(|material| {
+                old_materials
+                    .get_mut(&(Arc::as_ptr(material) as usize))
+                    .and_then(VecDeque::pop_front)
+            })
+            .collect();
+
+        // Release removed coarse pages before admitting new ones. Meshes can still
+        // reuse their buffers and bind a different material after this step.
+        for id in old_materials.into_values().flatten() {
+            layer.unregister_texture(id);
+        }
+        for (index, (material, id)) in scene.materials.iter().zip(&mut ids).enumerate() {
+            if id.is_none() {
+                *id = layer
+                    .register(&device, &queue, material.layout.clone(), &material.coarse)
+                    .ok();
+            }
+            if let Some(id) = *id {
+                next.materials.insert(
+                    id,
+                    MaterialRegistration {
+                        source: Arc::downgrade(material),
+                        index,
+                    },
+                );
+            }
+        }
+        for mesh in &scene.meshes {
+            let Some(material) = ids[mesh.material] else {
+                continue;
+            };
+            let key = (
+                allocation_key(Arc::as_ptr(&mesh.vertices)),
+                allocation_key(Arc::as_ptr(&mesh.indices)),
+            );
+            let id = old_meshes.get_mut(&key).and_then(VecDeque::pop_front);
+            let id = if let Some(id) = id {
+                layer.meshes.get_mut(&id).unwrap().material = material;
+                id
+            } else if let Ok(id) = layer.add_mesh(&device, material, &mesh.vertices, &mesh.indices)
+            {
+                id
+            } else {
+                continue;
+            };
+            next.meshes.insert(
+                id,
+                MeshRegistration {
+                    vertices: Arc::downgrade(&mesh.vertices),
+                    indices: Arc::downgrade(&mesh.indices),
+                },
+            );
+        }
+        for id in old_meshes.into_values().flatten() {
+            layer.remove_mesh(id);
+        }
+        self.document_textures = Some(next);
+    }
+
+    pub fn take_document_mips(&mut self) -> Vec<NativeMipRequest> {
+        let Some(state) = &self.document_textures else {
+            return Vec::new();
+        };
+        let Some(layer) = &mut self.textured else {
+            return Vec::new();
+        };
+        layer
+            .take_requests()
+            .into_iter()
+            .filter_map(|page| {
+                state
+                    .materials
+                    .get(&page.texture)
+                    .map(|material| NativeMipRequest {
+                        material: material.index,
+                        page,
+                    })
+            })
+            .collect()
+    }
+
+    pub fn complete_document_mip(
+        &mut self,
+        document: &threex_core::Document,
+        request: NativeMipRequest,
+        bytes: Result<&[u8], MipError>,
+    ) -> bool {
+        let Some(state) = &self.document_textures else {
+            return false;
+        };
+        let Some(material) = state.materials.get(&request.page.texture) else {
+            return false;
+        };
+        let scene = document.textures();
+        // The loader's index addressed the dispatch-time snapshot. An insertion
+        // can move the same material, but a replaced source must never accept it.
+        if state.scene.as_ptr() != Arc::as_ptr(scene)
+            && !scene
+                .materials
+                .iter()
+                .any(|source| Arc::as_ptr(source) == material.source.as_ptr())
+        {
+            return false;
+        }
+        // A bad page changes the selection plan, so allow the next coarser candidate to be requested.
+        !matches!(
+            self.textured.as_mut().unwrap().complete(
+                &self.device,
+                &self.queue,
+                request.page,
+                bytes
+            ),
+            Ok(false) | Err(MipError::Budget)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        PageAdmission, Renderer,
+        quantized_tests::{device, draw, pixels, texture},
+    };
+    use threex_core::{
+        Document,
+        asset_pages::page_hash,
+        texture_mips::{MipDescriptor, TextureEdit, TexturedMesh},
+    };
+
+    #[test]
+    #[ignore = "Requires an accessible hardware GPU"]
+    fn hardware_partial_texture_edit_preserves_gpu_resources_and_fallback() {
+        let material = |fine: [u8; 4], coarse: [u8; 4]| {
+            let fine = fine.repeat(64);
+            let coarse = coarse.repeat(16);
+            let layout = MipLayout::new(
+                [8; 2],
+                &[
+                    MipDescriptor {
+                        offset: 0,
+                        hash: page_hash(&fine),
+                    },
+                    MipDescriptor {
+                        offset: 256,
+                        hash: page_hash(&coarse),
+                    },
+                ],
+                320,
+            )
+            .unwrap();
+            (
+                Arc::new(TextureMaterial {
+                    source: page_hash(&fine),
+                    layout,
+                    coarse,
+                }),
+                fine,
+            )
+        };
+        let mesh = |material, left: f32| {
+            Arc::new(TexturedMesh {
+                material,
+                vertices: [[left, -1.], [left + 1., -1.], [left + 1., 1.], [left, 1.]]
+                    .map(|[x, y]| TexturedVertex {
+                        position: [x, y, 0.],
+                        uv: [x - left, (y + 1.) / 2.],
+                    })
+                    .into(),
+                indices: [0, 1, 2, 0, 2, 3].into(),
+            })
+        };
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let (left, fine) = material(red, green);
+        let (right, obsolete_fine) = material(blue, green);
+        let mut document = Document::default();
+        document
+            .set_textures(TextureScene {
+                materials: vec![left, right],
+                meshes: vec![mesh(0, -1.), mesh(1, 0.)],
+            })
+            .unwrap();
+
+        let (device, queue) = device(false);
+        let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+        let target = texture(&renderer);
+        let colors = |renderer: &Renderer| {
+            let bytes = pixels(renderer, &target);
+            [20, 44].map(|x| <[u8; 4]>::try_from(&bytes[(32 * 64 + x) * 4..][..4]).unwrap())
+        };
+        renderer.sync_document_textures(&document);
+        draw(&mut renderer, &document, &target);
+        let [left_request, old_request]: [NativeMipRequest; 2] =
+            renderer.take_document_mips().try_into().unwrap();
+        assert_eq!((left_request.material, old_request.material), (0, 1));
+        assert!(renderer.complete_document_mip(&document, left_request, Ok(&fine)));
+        draw(&mut renderer, &document, &target);
+        assert_eq!(colors(&renderer), [red, green]);
+
+        let layer = renderer.textured.as_ref().unwrap();
+        let left_view = layer.materials[&left_request.page.texture]
+            .mips
+            .select(0)
+            .unwrap()
+            .1
+            .clone();
+        let buffers: Vec<_> = layer
+            .meshes
+            .iter()
+            .map(|(&id, m)| (id, m.vertices.clone(), m.indices.clone()))
+            .collect();
+
+        let (replacement, _) = material(green, blue);
+        document
+            .commit(
+                document.revision(),
+                &TextureEdit::ReplaceMaterial(1, replacement).command(),
+            )
+            .unwrap();
+        assert!(!renderer.complete_document_mip(&document, old_request, Ok(&obsolete_fine)));
+        renderer.sync_document_textures(&document);
+        draw(&mut renderer, &document, &target);
+        assert!(!renderer.complete_document_mip(&document, old_request, Ok(&obsolete_fine)));
+        assert_eq!(colors(&renderer), [red, blue]);
+        let [request]: [NativeMipRequest; 1] = renderer.take_document_mips().try_into().unwrap();
+        assert_eq!(request.material, 1);
+        assert_ne!(request.page.texture, old_request.page.texture);
+
+        // Shift both indices with an unrelated insertion while the new request is active.
+        let (unused, _) = material(blue, red);
+        document
+            .commit(
+                document.revision(),
+                &TextureEdit::InsertMaterial(0, unused).command(),
+            )
+            .unwrap();
+        renderer.sync_document_textures(&document);
+        draw(&mut renderer, &document, &target);
+        assert!(renderer.take_document_mips().is_empty());
+        assert!(renderer.complete_document_mip(&document, request, Err(MipError::Checksum)));
+        draw(&mut renderer, &document, &target);
+        assert_eq!(colors(&renderer), [red, blue]);
+        assert!(renderer.take_document_mips().is_empty());
+
+        let layer = renderer.textured.as_ref().unwrap();
+        let left_mips = &layer.materials[&left_request.page.texture].mips;
+        assert_eq!(left_mips.resident_bytes(), 320);
+        assert_eq!(left_mips.select(0).unwrap().1, &left_view);
+        for (id, vertices, indices) in &buffers {
+            let mesh = &layer.meshes[id];
+            assert_eq!(&mesh.vertices, vertices);
+            assert_eq!(&mesh.indices, indices);
+        }
+
+        let mut edited = (*document.textures().meshes[1]).clone();
+        Arc::make_mut(&mut edited.vertices)[0].uv = [0.25, 0.25];
+        document
+            .commit(
+                document.revision(),
+                &TextureEdit::ReplaceMesh(1, edited.into()).command(),
+            )
+            .unwrap();
+        renderer.sync_document_textures(&document);
+        draw(&mut renderer, &document, &target);
+        let layer = renderer.textured.as_ref().unwrap();
+        let (id, vertices, indices) = &buffers[0];
+        assert_eq!(&layer.meshes[id].vertices, vertices);
+        assert_eq!(&layer.meshes[id].indices, indices);
+        assert!(!layer.meshes.contains_key(&buffers[1].0));
+        assert_eq!(colors(&renderer), [red, blue]);
+
+        renderer.textured_scene().set_budgets(192, 512).unwrap();
+        draw(&mut renderer, &document, &target);
+        assert_eq!(colors(&renderer), [green, blue]);
+        assert!(renderer.take_document_mips().is_empty());
+    }
+
+    #[test]
+    #[ignore = "Requires an accessible hardware GPU with timestamp support"]
+    fn hardware_adaptive_quality_responds_to_sustained_gpu_load() {
+        use crate::asset_pages::{Lod, tests::fixture};
+        let (manifest, pages) = fixture();
+        let doc = crate::asset_pages::tests::document(manifest.reference());
+        let (device, queue) = device(true);
+        let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(renderer.set_gpu_timing(true));
+        let small = texture(&renderer);
+        let large = renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 2048,
+                height: 2048,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let PageAdmission::Load(root) = renderer
+            .request_asset_page(&doc, 1, manifest.clone(), 0)
+            .unwrap()
+        else {
+            panic!()
+        };
+        renderer
+            .complete_asset_page(
+                &doc,
+                root,
+                Ok(manifest.decode_page(0, pages[0].clone()).unwrap()),
+            )
+            .unwrap();
+        let mut vp = threex_core::identity();
+        vp[3][2] = 0.5;
+        let vp = bytemuck::cast(vp);
+
+        let coarse = [0, 255, 0, 255].repeat(16);
+        let fine = [255, 0, 0, 255].repeat(64);
+        let layout = MipLayout::new(
+            [8; 2],
+            &[
+                MipDescriptor {
+                    offset: 0,
+                    hash: page_hash(&fine),
+                },
+                MipDescriptor {
+                    offset: 256,
+                    hash: page_hash(&coarse),
+                },
+            ],
+            320,
+        )
+        .unwrap();
+        let device = renderer.device.clone();
+        let queue = renderer.queue.clone();
+        let layer = renderer.textured_scene();
+        layer.set_budgets(320, 0).unwrap();
+        let id = layer.register(&device, &queue, layout, &coarse).unwrap();
+        let vertices = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| TexturedVertex {
+            position: [x, y, -0.25],
+            uv: [(x + 1.) * 0.5, (y + 1.) * 0.5],
+        });
+        layer
+            .add_mesh(&device, id, &vertices, &[0, 1, 2, 0, 2, 3])
+            .unwrap();
+
+        let frame = |renderer: &mut Renderer, target: &wgpu::Texture| {
+            renderer.render(
+                doc.scene(),
+                &target.create_view(&Default::default()),
+                target.width(),
+                target.height(),
+                &vp,
+            );
+            for _ in 0..3 {
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                if let Some(sample) = renderer.take_gpu_timing() {
+                    return sample.culling_ns + sample.drawing_ns + sample.hiz_build_ns;
+                }
+            }
+            panic!("GPU timestamp did not resolve");
+        };
+        for _ in 0..4 {
+            frame(&mut renderer, &large);
+            frame(&mut renderer, &small);
+        }
+        let mut low = Vec::new();
+        let mut high = Vec::new();
+        for _ in 0..9 {
+            low.push(frame(&mut renderer, &small));
+        }
+        for _ in 0..9 {
+            high.push(frame(&mut renderer, &large));
+        }
+        low.sort_by(f64::total_cmp);
+        high.sort_by(f64::total_cmp);
+        let target = low[4] + (high[4] - low[4]) * 0.55;
+        println!(
+            "GPU medians: light {:.3} ms, heavy {:.3} ms, target {:.3} ms",
+            low[4] / 1e6,
+            high[4] / 1e6,
+            target / 1e6
+        );
+        assert!(low[4] < target * 0.8 && high[4] > target * 1.1);
+
+        let root = &renderer.cpu_lod.hierarchy(manifest.reference()).nodes()[0];
+        let error = threex_core::visibility::BoundsView::new(&vp, 64, 64)
+            .unwrap()
+            .assess(root.bounds, &doc.scene().instances()[0].model, root.error)
+            .error_pixels;
+        renderer
+            .set_cpu_lod_policy(crate::cpu_lod::CpuLodPolicy {
+                max_error_pixels: (error / 1.1) as f32,
+                ..Default::default()
+            })
+            .unwrap();
+        frame(&mut renderer, &small);
+        assert_eq!(renderer.cpu_lod_status().detail_wanted, 1);
+        let requested = crate::streaming::RequestBudget {
+            requests: 1,
+            visits: 8,
+            bytes: 4096,
+        };
+        let view = crate::streaming::StreamingView {
+            camera: vp.map(f32::to_bits),
+            size: [64, 64],
+            error_pixels: 0.1_f32.to_bits(),
+        };
+        let plan = |renderer: &Renderer| {
+            crate::streaming::plan(
+                &manifest,
+                &doc.scene().instances()[0].model,
+                view,
+                &mut renderer.geometry_prefetch_budget(requested),
+            )
+        };
+        assert_eq!(plan(&renderer).pages, [1]);
+        assert!(
+            renderer.set_adaptive_quality(Some(std::time::Duration::from_nanos(target as u64)))
+        );
+        let mut changes = 0;
+        for target in [&large, &small].into_iter().cycle().take(24) {
+            let before = renderer.quality_step();
+            frame(&mut renderer, target);
+            changes += usize::from(before != renderer.quality_step());
+        }
+        assert!(changes <= 1, "{changes} changes under alternating load");
+        assert!(
+            renderer.set_adaptive_quality(Some(std::time::Duration::from_nanos(target as u64)))
+        );
+        // No explicit profiling reads: exercise the native render-loop poll path.
+        assert!(!renderer.set_gpu_timing(false));
+        for _ in 0..100 {
+            renderer.render(
+                doc.scene(),
+                &large.create_view(&Default::default()),
+                large.width(),
+                large.height(),
+                &vp,
+            );
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            if renderer.quality_step().lod_multiplier() > 1. {
+                break;
+            }
+        }
+        assert!(renderer.set_gpu_timing(true));
+        assert!(renderer.quality_step().lod_multiplier() > 1.);
+        renderer.textured_scene().set_budgets(320, 256).unwrap();
+        frame(&mut renderer, &small);
+        assert_eq!(renderer.size, (56, 56));
+        assert!(plan(&renderer).pages.is_empty());
+        assert_eq!(renderer.cpu_lod_status().detail_wanted, 0);
+        assert_eq!(renderer.asset_pages.select(&manifest, false).lod, Lod::Root);
+        assert!(renderer.textured_scene().take_requests().is_empty());
+        assert_eq!(&pixels(&renderer, &small)[..4], &[0, 255, 0, 255]);
+
+        for _ in 0..120 {
+            frame(&mut renderer, &small);
+            if renderer.quality_step().lod_multiplier() == 1. {
+                break;
+            }
+        }
+        assert_eq!(renderer.quality_step().lod_multiplier(), 1.);
+        frame(&mut renderer, &small);
+        assert_eq!(renderer.cpu_lod_status().detail_wanted, 1);
+        assert_eq!(renderer.size, (64, 64));
+        assert_eq!(plan(&renderer).pages, [1]);
+        let [request]: [MipRequest; 1] = renderer
+            .textured_scene()
+            .take_requests()
+            .try_into()
+            .unwrap();
+        assert_eq!(request.level, 0);
+        assert_eq!(
+            renderer
+                .textured_scene()
+                .complete(&device, &queue, request, Err(MipError::Checksum)),
+            Err(MipError::Checksum)
+        );
+        frame(&mut renderer, &small);
+        assert_eq!(&pixels(&renderer, &small)[..4], &[0, 255, 0, 255]);
+    }
 }

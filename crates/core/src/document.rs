@@ -1,6 +1,7 @@
 //! Optional editing owner above Scene. No window, IPC, GPU, or filesystem types.
+use crate::checkpoint::{is_texture_command, resolve_texture_edit};
 use crate::{Object, Scene};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Typed failures for hosts to translate into localized messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub struct Document {
     pub(crate) id: Option<crate::DocumentId>,
     pub(crate) ledger: crate::request::RequestLedger,
     pub(crate) scene: Scene,
+    pub(crate) textures: std::sync::Arc<crate::texture_mips::TextureScene>,
     pub(crate) undo: Vec<Edit>,
     pub(crate) redo: Vec<Edit>,
     pub(crate) history_bytes: usize,
@@ -38,6 +40,7 @@ pub struct Document {
 pub struct PreparedTransaction {
     stamp: crate::SceneStamp,
     scene: crate::scene::SceneEdit,
+    textures: Option<Arc<crate::texture_mips::TextureScene>>,
     history: PreparedHistory,
     revision: u64,
 }
@@ -83,6 +86,7 @@ impl Document {
             id: None,
             ledger: Default::default(),
             scene: Scene::default(),
+            textures: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             history_bytes: 0,
@@ -92,6 +96,34 @@ impl Document {
     }
     pub fn scene(&self) -> &Scene {
         &self.scene
+    }
+    pub fn textures(&self) -> &std::sync::Arc<crate::texture_mips::TextureScene> {
+        &self.textures
+    }
+    /// Initialize render data before opening the native worker. Use a texture command for edits.
+    pub fn set_textures(
+        &mut self,
+        textures: crate::texture_mips::TextureScene,
+    ) -> Result<(), crate::texture_mips::MipError> {
+        textures.validate()?;
+        if textures != *self.textures {
+            if self
+                .undo
+                .iter()
+                .chain(&self.redo)
+                .any(|edit| is_texture_command(&edit.forward) || is_texture_command(&edit.inverse))
+            {
+                return Err(crate::texture_mips::MipError::Layout);
+            }
+            self.scene.revision = self
+                .scene
+                .revision
+                .checked_add(1)
+                .filter(|&n| n != u64::MAX)
+                .ok_or(crate::texture_mips::MipError::Budget)?;
+            self.textures = std::sync::Arc::new(textures);
+        }
+        Ok(())
     }
     pub fn revision(&self) -> u64 {
         self.scene.revision
@@ -129,6 +161,9 @@ impl Document {
             return Err(DocumentError::InvalidCommand(
                 "Truncated command buffer".into(),
             ));
+        }
+        if is_texture_command(commands) {
+            return self.prepare_texture_commit(self.scene.stamp(), commands, &self.textures);
         }
         let mut before = BTreeMap::new();
         let mut exists = BTreeMap::new();
@@ -177,6 +212,7 @@ impl Document {
         Ok(PreparedTransaction {
             stamp: self.scene.stamp(),
             scene,
+            textures: None,
             revision,
             history: PreparedHistory::Commit(Edit {
                 forward: commands.to_vec(),
@@ -184,6 +220,50 @@ impl Document {
             }),
         })
     }
+    fn prepare_texture_edit(
+        &self,
+        stamp: crate::SceneStamp,
+        next: crate::texture_mips::TextureScene,
+        current: &crate::texture_mips::TextureScene,
+        history: PreparedHistory,
+    ) -> Result<PreparedTransaction, DocumentError> {
+        let textures = (!next.same_content(current)).then(|| Arc::new(next));
+        let revision = stamp
+            .revision
+            .checked_add(u64::from(textures.is_some()))
+            .filter(|&revision| revision != u64::MAX)
+            .ok_or(DocumentError::RevisionExhausted)?;
+        Ok(PreparedTransaction {
+            stamp,
+            scene: self.scene.prepare(&[]).expect("empty scene edit"),
+            textures,
+            revision,
+            history,
+        })
+    }
+
+    fn prepare_texture_commit(
+        &self,
+        stamp: crate::SceneStamp,
+        commands: &[u8],
+        current: &crate::texture_mips::TextureScene,
+    ) -> Result<PreparedTransaction, DocumentError> {
+        let (next, inverse) = resolve_texture_edit(commands, current, true)
+            .map_err(|_| DocumentError::InvalidCommand("Invalid texture scene edit".into()))?;
+        if commands.len() + inverse.len() > self.history_limit {
+            return Err(DocumentError::HistoryCapacity);
+        }
+        self.prepare_texture_edit(
+            stamp,
+            next,
+            current,
+            PreparedHistory::Commit(Edit {
+                forward: commands.to_vec(),
+                inverse,
+            }),
+        )
+    }
+
     /// Prepare up to 32 dependent edits without cloning the Document or its history.
     /// Each edit retains its own revision and Undo boundary. Any invalid edit rejects the group.
     pub fn prepare_group(
@@ -243,6 +323,10 @@ impl Document {
         }
         let changed = prepared.revision != self.revision();
         self.scene.apply_edit(prepared.scene);
+        if let Some(textures) = prepared.textures {
+            self.textures = textures;
+            self.scene.revision = prepared.revision;
+        }
         if !changed {
             return Ok(self.revision());
         }
@@ -266,6 +350,16 @@ impl Document {
     pub fn prepare_undo(&self, expected: u64) -> Result<PreparedTransaction, DocumentError> {
         self.check_revision(expected)?;
         let edit = self.undo.last().ok_or(DocumentError::NothingToUndo)?;
+        if is_texture_command(&edit.inverse) {
+            return self.prepare_texture_edit(
+                self.scene.stamp(),
+                resolve_texture_edit(&edit.inverse, &self.textures, false)
+                    .map_err(|_| DocumentError::InvalidCommand("Invalid texture history".into()))?
+                    .0,
+                &self.textures,
+                PreparedHistory::Undo,
+            );
+        }
         let scene = self
             .scene
             .prepare(&edit.inverse)
@@ -274,12 +368,23 @@ impl Document {
             stamp: self.scene.stamp(),
             revision: expected + u64::from(scene.changes_scene(&self.scene)),
             scene,
+            textures: None,
             history: PreparedHistory::Undo,
         })
     }
     pub fn prepare_redo(&self, expected: u64) -> Result<PreparedTransaction, DocumentError> {
         self.check_revision(expected)?;
         let edit = self.redo.last().ok_or(DocumentError::NothingToRedo)?;
+        if is_texture_command(&edit.forward) {
+            return self.prepare_texture_edit(
+                self.scene.stamp(),
+                resolve_texture_edit(&edit.forward, &self.textures, false)
+                    .map_err(|_| DocumentError::InvalidCommand("Invalid texture history".into()))?
+                    .0,
+                &self.textures,
+                PreparedHistory::Redo,
+            );
+        }
         let scene = self
             .scene
             .prepare(&edit.forward)
@@ -288,6 +393,7 @@ impl Document {
             stamp: self.scene.stamp(),
             revision: expected + u64::from(scene.changes_scene(&self.scene)),
             scene,
+            textures: None,
             history: PreparedHistory::Redo,
         })
     }
@@ -304,6 +410,7 @@ impl Document {
         DocumentSnapshot {
             revision: self.revision(),
             objects: self.scene.objects().collect(),
+            textures: self.textures.clone(),
         }
     }
 }
@@ -311,6 +418,7 @@ impl Document {
 pub struct DocumentSnapshot {
     pub revision: u64,
     pub objects: BTreeMap<u32, Object>,
+    pub textures: std::sync::Arc<crate::texture_mips::TextureScene>,
 }
 fn restore_record(id: u32, object: Object, asset_touched: bool) -> Vec<u8> {
     let mut bytes = record(2, id, object).to_vec();
@@ -341,6 +449,7 @@ pub(crate) fn record(op: u32, id: u32, o: Object) -> [u8; 64] {
 pub struct CommitGroupBuilder<'a> {
     document: &'a Document,
     overlay: BTreeMap<u32, Option<Object>>,
+    textures: Arc<crate::texture_mips::TextureScene>,
     plans: Vec<PreparedTransaction>,
     pub(crate) revision: u64,
     bytes: usize,
@@ -350,6 +459,7 @@ impl<'a> CommitGroupBuilder<'a> {
         Self {
             document,
             overlay: BTreeMap::new(),
+            textures: document.textures.clone(),
             plans: Vec::new(),
             revision: document.revision(),
             bytes: 0,
@@ -370,6 +480,20 @@ impl<'a> CommitGroupBuilder<'a> {
             || !bytes.len().is_multiple_of(64)
         {
             return Err(DocumentError::CommandTooLarge);
+        }
+        if is_texture_command(bytes) {
+            let mut stamp = self.document.scene.stamp();
+            stamp.revision = self.revision;
+            let plan = self
+                .document
+                .prepare_texture_commit(stamp, bytes, &self.textures)?;
+            if let Some(textures) = &plan.textures {
+                self.textures = textures.clone();
+            }
+            self.revision = plan.revision;
+            self.bytes += bytes.len();
+            self.plans.push(plan);
+            return Ok(self.revision);
         }
         let lookup = |id| {
             self.overlay
@@ -436,6 +560,7 @@ impl<'a> CommitGroupBuilder<'a> {
         self.plans.push(PreparedTransaction {
             stamp,
             scene,
+            textures: None,
             revision,
             history: PreparedHistory::Commit(Edit {
                 forward: bytes.to_vec(),

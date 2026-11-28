@@ -348,7 +348,7 @@ fn v6_journal_reanchors_before_new_asset_edits_and_restart() {
     let path = t.0.join("autosave.txj");
     fs::write(&path, journal).unwrap();
     let mut owner = AutosaveDocument::open(DocumentStore::new(&t.0)).unwrap();
-    assert_eq!(&fs::read(&path).unwrap()[..8], b"THREEXJ7");
+    assert_eq!(&fs::read(&path).unwrap()[..8], b"THREEXJ9");
     let asset = AssetRef::new(new_asset_id().unwrap(), 1, [7; 32]).unwrap();
     let r = request(
         id,

@@ -1,7 +1,7 @@
 //! Write-ahead transaction log with an immutable, self-contained checkpoint anchor.
 use super::*;
 use std::io::{Seek, SeekFrom};
-const MAGIC: &[u8; 8] = b"THREEXJ7";
+const MAGIC: &[u8; 8] = b"THREEXJ9";
 const MAX_LOG: u64 = 256 * 1024 * 1024;
 const MAX_RECORD: usize = 256 * 1024 + 21;
 fn segment_flags(commands: &[u8]) -> bool {
@@ -93,7 +93,9 @@ impl AutosaveDocument {
             || header == b"THREEXJ3"
             || header == b"THREEXJ4"
             || header == b"THREEXJ5"
-            || header == b"THREEXJ6";
+            || header == b"THREEXJ6"
+            || header == b"THREEXJ7"
+            || header == b"THREEXJ8";
         // Only a writer repairs the invalid suffix. Read-only recovery never modifies files.
         if valid_bytes == 0 {
             fs::copy(
@@ -548,6 +550,8 @@ fn read_log(store: &DocumentStore) -> Result<(LoadedDocument, u64), StorageError
     let v4 = bytes.get(..8) == Some(b"THREEXJ4".as_slice());
     let v5 = bytes.get(..8) == Some(b"THREEXJ5".as_slice());
     let v6 = bytes.get(..8) == Some(b"THREEXJ6".as_slice());
+    let v7 = bytes.get(..8) == Some(b"THREEXJ7".as_slice());
+    let v8 = bytes.get(..8) == Some(b"THREEXJ8".as_slice());
     if bytes.get(..7) == Some(&MAGIC[..7])
         && bytes.get(..8) != Some(MAGIC.as_slice())
         && !legacy
@@ -556,10 +560,21 @@ fn read_log(store: &DocumentStore) -> Result<(LoadedDocument, u64), StorageError
         && !v4
         && !v5
         && !v6
+        && !v7
+        && !v8
     {
         return Err(StorageError::UnsupportedJournalVersion);
     }
-    if bytes.get(..8) != Some(MAGIC.as_slice()) && !legacy && !v2 && !v3 && !v4 && !v5 && !v6 {
+    if bytes.get(..8) != Some(MAGIC.as_slice())
+        && !legacy
+        && !v2
+        && !v3
+        && !v4
+        && !v5
+        && !v6
+        && !v7
+        && !v8
+    {
         return fallback(store, bytes.len() as u64);
     }
     let Some((base, mut at)) = decode(&bytes, 8, MAX_BYTES as usize) else {
@@ -852,7 +867,7 @@ mod tests {
         legacy.extend(frame(&old));
         fs::write(&path, legacy).unwrap();
         let mut a = AutosaveDocument::open(DocumentStore::new(&t.0)).unwrap();
-        assert_eq!(&fs::read(&path).unwrap()[..8], b"THREEXJ7");
+        assert_eq!(&fs::read(&path).unwrap()[..8], b"THREEXJ9");
         assert!(a.request(&first).unwrap().replayed);
         let plane = request(
             2,
@@ -945,7 +960,7 @@ mod tests {
         legacy.extend(frame(&checkpoint));
         fs::write(&path, legacy).unwrap();
         let mut a = AutosaveDocument::open(DocumentStore::new(&t.0)).unwrap();
-        assert_eq!(&fs::read(&path).unwrap()[..8], b"THREEXJ7");
+        assert_eq!(&fs::read(&path).unwrap()[..8], b"THREEXJ9");
         assert!(a.request(&box_request).unwrap().replayed);
         let plane = request(2, 1, GeometryKind::Plane, false);
         a.request(&plane).unwrap();
@@ -1408,7 +1423,7 @@ mod tests {
         );
         assert!(t.0.join("autosave.damaged").exists());
         let mut b = fs::read(&path).unwrap();
-        b[7] = b'8';
+        b[7] = b'X';
         fs::write(&path, b).unwrap();
         assert!(matches!(
             DocumentStore::new(&t.0).load(),
@@ -1695,6 +1710,353 @@ mod request_fault_tests {
         b[4..8].copy_from_slice(&1u32.to_le_bytes());
         b
     }
+    #[test]
+    fn partial_texture_edits_recover_large_scene_and_replay_once() {
+        use std::sync::Arc;
+        use threex_core::texture_mips::{
+            MipDescriptor, MipLayout, TextureEdit, TextureMaterial, TextureScene, TexturedMesh,
+            TexturedVertex, texture_scene_command,
+        };
+        let material = |color: [u8; 4]| {
+            Arc::new(TextureMaterial {
+                source: [color[0]; 32],
+                layout: MipLayout::new(
+                    [1, 1],
+                    &[MipDescriptor {
+                        offset: 0,
+                        hash: threex_core::asset_pages::page_hash(&color),
+                    }],
+                    4,
+                )
+                .unwrap(),
+                coarse: color.to_vec(),
+            })
+        };
+        let vertex = TexturedVertex {
+            position: [0., 0., 0.5],
+            uv: [0., 0.],
+        };
+        let mesh = Arc::new(TexturedMesh {
+            material: 0,
+            vertices: [vertex; 3].into(),
+            indices: [0, 1, 2].into(),
+        });
+        let large_mesh = Arc::new(TexturedMesh {
+            vertices: vec![vertex; 16_384].into(),
+            ..(*mesh).clone()
+        });
+        let initial = TextureScene {
+            materials: vec![material([1, 2, 3, 255]), material([4, 5, 6, 255])],
+            meshes: vec![large_mesh, mesh.clone()],
+        };
+        let replacement = texture_scene_command(&initial).unwrap();
+        assert!(replacement.len() > 256 * 1024);
+        let mut doc = threex_core::Document::default();
+        doc.set_textures(initial.clone()).unwrap();
+        assert_eq!(
+            doc.commit(1, &replacement),
+            Err(threex_core::DocumentError::CommandTooLarge)
+        );
+        assert!(
+            doc.commit(1, &TextureEdit::RemoveMaterial(0).command())
+                .is_err()
+        );
+        assert_eq!(doc.revision(), 1);
+
+        let temp = crate::tests::Temp::new();
+        let store = || DocumentStore::new(&temp.0);
+        store().save(&doc).unwrap();
+        let mut owner = AutosaveDocument::open(store()).unwrap();
+        let document_id = owner.document().document_id().unwrap();
+        let request = |sequence, action| ProtocolRequest {
+            protocol_version: 1,
+            document_id,
+            session_id: threex_core::SessionId::from_bytes([63; 16]).unwrap(),
+            sequence,
+            action,
+        };
+        let change_color = material([9, 8, 7, 255]);
+        let change_uv = Arc::new(TexturedMesh {
+            material: 1,
+            vertices: [TexturedVertex {
+                uv: [0.25, 0.75],
+                ..vertex
+            }; 3]
+                .into(),
+            ..(*mesh).clone()
+        });
+        let commands = [
+            TextureEdit::ReplaceMaterial(1, change_color.clone()).command(),
+            TextureEdit::ReplaceMesh(1, change_uv.clone()).command(),
+        ];
+        assert!(commands.iter().all(|cmd| cmd.len() < 256));
+        let [first, second]: [ProtocolRequest; 2] = commands
+            .into_iter()
+            .enumerate()
+            .map(|(i, commands)| {
+                request(
+                    i as u64 + 1,
+                    ProtocolAction::Commit {
+                        expected_revision: i as u64 + 1,
+                        commands,
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let preserved = owner.document().textures().meshes[0].clone();
+        owner
+            .request_group_with(&[&first, &second], |_| Ok(()))
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &preserved,
+            &owner.document().textures().meshes[0]
+        ));
+        let expected = owner.document().textures().clone();
+        drop(owner);
+        OpenOptions::new()
+            .append(true)
+            .open(temp.0.join("autosave.txj"))
+            .unwrap()
+            .write_all(&[3, 0])
+            .unwrap();
+        assert_eq!(store().load().unwrap().discarded_journal_bytes, 2);
+        let mut owner = AutosaveDocument::open(store()).unwrap();
+        assert_eq!(owner.document().textures(), &expected);
+        assert!(owner.request(&first).unwrap().replayed);
+        assert!(owner.request(&second).unwrap().replayed);
+        assert_eq!(owner.document().revision(), 3);
+        owner
+            .request(&request(
+                3,
+                ProtocolAction::Undo {
+                    expected_revision: 3,
+                },
+            ))
+            .unwrap();
+        owner
+            .request(&request(
+                4,
+                ProtocolAction::Undo {
+                    expected_revision: 4,
+                },
+            ))
+            .unwrap();
+        assert_eq!(**owner.document().textures(), initial);
+        owner.save().unwrap();
+        drop(owner);
+
+        let mut owner = AutosaveDocument::open(store()).unwrap();
+        assert!(owner.request(&second).unwrap().replayed);
+        owner
+            .request(&request(
+                5,
+                ProtocolAction::Redo {
+                    expected_revision: 5,
+                },
+            ))
+            .unwrap();
+        owner
+            .request(&request(
+                6,
+                ProtocolAction::Redo {
+                    expected_revision: 6,
+                },
+            ))
+            .unwrap();
+        assert_eq!(owner.document().textures(), &expected);
+
+        let remove_mesh = TextureEdit::RemoveMesh(1).command();
+        let remove_material = TextureEdit::RemoveMaterial(1).command();
+        owner
+            .commit_group(7, &[&remove_mesh, &remove_material])
+            .unwrap();
+        assert_eq!(owner.document().textures().meshes.len(), 1);
+        assert_eq!(owner.document().textures().materials.len(), 1);
+        owner.undo(9).unwrap();
+        owner.undo(10).unwrap();
+        assert_eq!(owner.document().textures(), &expected);
+    }
+
+    #[test]
+    fn texture_import_survives_process_exit_before_save_and_replay() {
+        use threex_core::texture_mips::{
+            MipDescriptor, MipLayout, TextureMaterial, TextureScene, TexturedMesh, TexturedVertex,
+            texture_scene_command,
+        };
+        let scene = |u| {
+            let coarse = vec![21, 87, 44, 255];
+            TextureScene {
+                materials: vec![
+                    TextureMaterial {
+                        source: [1; 32],
+                        layout: MipLayout::new(
+                            [1, 1],
+                            &[MipDescriptor {
+                                offset: 0,
+                                hash: threex_core::asset_pages::page_hash(&coarse),
+                            }],
+                            4,
+                        )
+                        .unwrap(),
+                        coarse,
+                    }
+                    .into(),
+                ],
+                meshes: vec![
+                    TexturedMesh {
+                        material: 0,
+                        vertices: [[0., 0.], [1., 0.], [0., 1.]]
+                            .map(|[x, y]| TexturedVertex {
+                                position: [x, y, 0.5],
+                                uv: [u * x, y],
+                            })
+                            .into(),
+                        indices: [0, 1, 2].into(),
+                    }
+                    .into(),
+                ],
+            }
+        };
+        let request = |owner: &AutosaveDocument, sequence, action| ProtocolRequest {
+            protocol_version: 1,
+            document_id: owner.document().document_id().unwrap(),
+            session_id: threex_core::SessionId::from_bytes([62; 16]).unwrap(),
+            sequence,
+            action,
+        };
+        let import = || ProtocolAction::Commit {
+            expected_revision: 0,
+            commands: texture_scene_command(&scene(1.)).unwrap(),
+        };
+        let edit = || ProtocolAction::Commit {
+            expected_revision: 1,
+            commands: texture_scene_command(&scene(0.5)).unwrap(),
+        };
+        if let Ok(path) = std::env::var("THREEX_MIP_IMPORT_CRASH") {
+            let mut owner = AutosaveDocument::open(DocumentStore::new(path)).unwrap();
+            owner.request(&request(&owner, 1, import())).unwrap();
+            let edit = request(&owner, 2, edit());
+            owner
+                .request_with(&edit, |stage| {
+                    if stage == 1 {
+                        std::process::exit(81);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            panic!("journal crash hook was not called");
+        }
+
+        let temp = crate::tests::Temp::new();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "journal::request_fault_tests::texture_import_survives_process_exit_before_save_and_replay"])
+            .env("THREEX_MIP_IMPORT_CRASH", &temp.0)
+            .stdout(std::process::Stdio::null())
+            .status().unwrap();
+        assert_eq!(status.code(), Some(81));
+        let store = || DocumentStore::new(&temp.0);
+        // Append an incomplete frame after the flushed edit.
+        OpenOptions::new()
+            .append(true)
+            .open(temp.0.join("autosave.txj"))
+            .unwrap()
+            .write_all(&[2, 0, 0])
+            .unwrap();
+        let recovered = store().load().unwrap();
+        assert_eq!(recovered.discarded_journal_bytes, 3);
+        assert_eq!(recovered.document.revision(), 2);
+        assert_eq!(**recovered.document.textures(), scene(0.5));
+
+        let mut owner = AutosaveDocument::open(store()).unwrap();
+        let resend = request(&owner, 2, edit());
+        assert!(
+            owner
+                .request(&request(&owner, 1, import()))
+                .unwrap()
+                .replayed
+        );
+        assert!(owner.request(&resend).unwrap().replayed);
+        assert_eq!(owner.document().revision(), 2);
+        owner
+            .request(&request(
+                &owner,
+                3,
+                ProtocolAction::Undo {
+                    expected_revision: 2,
+                },
+            ))
+            .unwrap();
+        assert_eq!(**owner.document().textures(), scene(1.));
+        owner
+            .request(&request(
+                &owner,
+                4,
+                ProtocolAction::Undo {
+                    expected_revision: 3,
+                },
+            ))
+            .unwrap();
+        assert!(owner.document().textures().materials.is_empty());
+        owner.save().unwrap();
+        drop(owner);
+
+        let mut owner = AutosaveDocument::open(store()).unwrap();
+        assert!(owner.request(&resend).unwrap().replayed);
+        assert_eq!(owner.document().revision(), 4);
+        assert!(owner.document().textures().materials.is_empty());
+        owner
+            .request(&request(
+                &owner,
+                5,
+                ProtocolAction::Redo {
+                    expected_revision: 4,
+                },
+            ))
+            .unwrap();
+        assert_eq!(**owner.document().textures(), scene(1.));
+        owner
+            .request(&request(
+                &owner,
+                6,
+                ProtocolAction::Redo {
+                    expected_revision: 5,
+                },
+            ))
+            .unwrap();
+        assert_eq!(**owner.document().textures(), scene(0.5));
+        assert_eq!(owner.document().revision(), 6);
+        let remove = request(
+            &owner,
+            7,
+            ProtocolAction::Commit {
+                expected_revision: 6,
+                commands: texture_scene_command(&TextureScene::default()).unwrap(),
+            },
+        );
+        let restore = request(
+            &owner,
+            8,
+            ProtocolAction::Commit {
+                expected_revision: 7,
+                commands: texture_scene_command(&scene(1.)).unwrap(),
+            },
+        );
+        let receipts = owner
+            .request_group_with(&[&remove, &restore], |_| Ok(()))
+            .unwrap();
+        assert_eq!(
+            receipts.iter().map(|r| r.revision).collect::<Vec<_>>(),
+            [7, 8]
+        );
+        drop(owner);
+        let mut owner = AutosaveDocument::open(store()).unwrap();
+        assert!(owner.request(&restore).unwrap().replayed);
+        assert_eq!(owner.document().revision(), 8);
+        assert_eq!(**owner.document().textures(), scene(1.));
+    }
+
     #[test]
     fn request_process_exit_and_every_truncated_suffix_are_atomic() {
         if let Ok(path) = std::env::var("THREEX_REQUEST_CRASH") {
