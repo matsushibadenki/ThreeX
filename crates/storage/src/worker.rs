@@ -379,9 +379,10 @@ impl JournalWorker {
             return Err(WorkerStartError::InvalidConfig);
         }
         let manifest_bytes = threex_core::hierarchy_asset::MAX_MANIFEST_BYTES as u64;
+        let decoded_bytes = threex_core::asset_pages::MAX_DECODED_MANIFEST_BYTES;
         let cpu_bytes = u64::from(ASSET_LOAD_CAPACITY)
-            * (threex_core::asset_pages::MAX_PAGE_BYTES + manifest_bytes)
-            + ROOT_METADATA_CAPACITY as u64 * manifest_bytes;
+            * (threex_core::asset_pages::MAX_PAGE_BYTES + manifest_bytes + decoded_bytes)
+            + ROOT_METADATA_CAPACITY as u64 * decoded_bytes;
         surfaces
             .reserve_asset_loader_memory(cpu_bytes)
             .map_err(|_| WorkerStartError::InvalidConfig)?;
@@ -772,6 +773,11 @@ impl Service {
             }
             self.root_metadata
                 .insert(cache_key, Arc::new(manifest.clone()));
+            self.load_stats.cached_decoded_manifest_bytes = self
+                .root_metadata
+                .values()
+                .map(|manifest| manifest.decoded_bytes())
+                .sum();
             if job.level == 0 && job.detail {
                 if let Some((view, budget)) = &job.streaming {
                     if let Some(model) = document.scene().world_transform(job.guard.entity()) {

@@ -136,8 +136,26 @@ struct Backend {
     manifests: BTreeMap<AssetRef, AssetManifest>,
     log: Arc<Mutex<Vec<Lod>>>,
     cuts: Option<CutLog>,
+    retirement: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 impl SurfaceBackend for Backend {
+    fn asset_retirement(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
+        self.retirement.clone().map(|signal| {
+            Box::new(move || signal.load(Ordering::Acquire)) as Box<dyn Fn() -> bool + Send>
+        })
+    }
+
+    fn asset_registration_bytes(&self) -> u64 {
+        self.manifests.len() as u64 * 16
+    }
+    fn new_asset_registration_bytes(&self, manifest: &AssetManifest) -> u64 {
+        if self.manifests.contains_key(&manifest.reference()) {
+            0
+        } else {
+            16
+        }
+    }
+
     fn asset_page_bytes(&self) -> u64 {
         self.pool.status().reserved_bytes
     }
@@ -197,6 +215,7 @@ fn backend(bytes: u64, log: Arc<Mutex<Vec<Lod>>>) -> Box<dyn SurfaceBackend> {
         pool: PagePool::new(bytes, 16),
         manifests: BTreeMap::new(),
         cuts: None,
+        retirement: None,
         log,
     })
 }
@@ -378,6 +397,10 @@ fn eight_leases_bound_staging_coalesce_and_shutdown_drains_blocked_work() {
         panic!()
     };
     assert_eq!(stats.pending, 8);
+    assert_eq!(
+        stats.reserved_decoded_manifest_bytes,
+        8 * threex_core::asset_pages::MAX_DECODED_MANIFEST_BYTES
+    );
     assert_eq!(stats.reserved_payload_bytes, 8 * 1024 * 1024);
     assert_eq!(stats.queued, 8);
     assert_eq!(stats.capacity_rejections, 1);
@@ -579,6 +602,7 @@ fn hierarchy_breadth_first_delivery_reuses_metadata_and_keeps_partial_coverage()
                 manifests: BTreeMap::new(),
                 log: Arc::new(Mutex::new(Vec::new())),
                 cuts: Some(cuts.clone()),
+                retirement: None,
             }),
             64,
             64,
@@ -603,6 +627,8 @@ fn hierarchy_breadth_first_delivery_reuses_metadata_and_keeps_partial_coverage()
     assert_eq!(stats.failed, 0);
     assert_eq!(stats.queued, 1);
     assert_eq!(stats.reserved_manifest_bytes, 0);
+    assert_eq!(stats.reserved_decoded_manifest_bytes, 0);
+    assert!(stats.cached_decoded_manifest_bytes > 0);
     assert_eq!(
         *reads.lock().unwrap(),
         vec![
@@ -764,6 +790,7 @@ fn view_streaming_shares_request_budget_across_roots_and_keeps_parent_coverage()
                 manifests: BTreeMap::new(),
                 log: Arc::new(Mutex::new(Vec::new())),
                 cuts: Some(cuts.clone()),
+                retirement: None,
             }),
             64,
             64,
@@ -962,8 +989,20 @@ fn combined_asset_budget_preserves_proxy_and_reuses_detached_capacity() {
     let path = t.0.join("asset");
     fs::write(&path, bytes).unwrap();
     let surfaces = NativeSurfaces::default();
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let first = surfaces
-        .attach(1, backend(96, Arc::default()), 64, 64)
+        .attach(
+            1,
+            Box::new(Backend {
+                pool: PagePool::new(96, 2),
+                manifests: BTreeMap::new(),
+                log: Arc::default(),
+                cuts: None,
+                retirement: Some(finished.clone()),
+            }),
+            64,
+            64,
+        )
         .unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
     let second = surfaces
@@ -980,18 +1019,28 @@ fn combined_asset_budget_preserves_proxy_and_reuses_detached_capacity() {
     let mut next = 0;
     bind(&client, &mut next, reference, 1);
     let cpu = surfaces.asset_memory_status().unwrap().cpu_reserved_bytes;
-    surfaces.set_asset_memory_budget(cpu + 48).unwrap();
+    surfaces.set_asset_memory_budget(cpu + 15).unwrap();
+    load(&client, &mut next, second, 1, path.clone(), false);
+    assert_eq!(idle(&client, &mut next).failed, 1);
+    assert!(log.lock().unwrap().is_empty());
+    surfaces.set_asset_memory_budget(cpu + 80).unwrap();
     load(&client, &mut next, first, 1, path.clone(), false);
     assert_eq!(idle(&client, &mut next).completed, 1);
     load(&client, &mut next, second, 1, path.clone(), false);
-    assert_eq!(idle(&client, &mut next).failed, 1);
+    assert_eq!(idle(&client, &mut next).failed, 2);
     assert_eq!(log.lock().unwrap().last(), Some(&Lod::BoundsProxy));
     assert_eq!(surfaces.asset_memory_status().unwrap().gpu_page_bytes, 48);
     assert_eq!(
-        surfaces.set_asset_memory_budget(cpu + 47),
+        surfaces.set_asset_memory_budget(cpu + 79),
         Err(SurfaceFailure::Capacity)
     );
     surfaces.detach(first).unwrap();
+    assert_eq!(surfaces.asset_memory_status().unwrap().retiring_bytes, 64);
+    load(&client, &mut next, second, 1, path.clone(), false);
+    assert_eq!(idle(&client, &mut next).failed, 3);
+    assert_eq!(log.lock().unwrap().last(), Some(&Lod::BoundsProxy));
+    finished.store(true, Ordering::Release);
+    assert_eq!(surfaces.asset_memory_status().unwrap().retiring_bytes, 0);
     load(&client, &mut next, second, 1, path, false);
     assert_eq!(idle(&client, &mut next).completed, 2);
     assert_eq!(log.lock().unwrap().last(), Some(&Lod::Root));

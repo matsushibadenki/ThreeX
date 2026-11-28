@@ -189,7 +189,11 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 🟢 [Done] 待機pageのaging。後着の有効要求による追い越しを最大8回に制限し、取消済み要求を先に処理してleaseを返す。
 🟢 [Done] view streaming batchのI/O byte budget。rootは最大読込量、詳細pageは子グループの実サイズを予約（[仕様](view-streaming.md)）。
 🟢 [Done] native surface間でCPU loader予約とGPU asset pageを合わせた共有予算（[仕様](view-streaming.md)）。
-🟠 [Next] proxy・展開済みmetadata・GPU退役領域を含む実使用量の計測と予算拡張。
+🟢 [Done] proxyバッファとrenderer側の展開済みLOD metadataを共有予算に追加（[仕様](view-streaming.md)）。
+🟢 [Done] loader leaseとroot cacheの展開済みmetadata予約を共有予算に追加（[仕様](view-streaming.md)）。
+🟢 [Done] native surfaceの解放待ちアセット領域を共有予算に計上（[仕様](view-streaming.md)）。
+🟢 [Done] Apple M4のMetalで退役通知・共有予算の再利用・proxyからrootへの切替をオフスクリーン検証。
+🟢 [Done] 独立したTauri WebviewWindow 2枚でMetalの完了通知・予算再利用・proxyとrootのpresentを確認（[再現手順](view-streaming.md)）。
 
 - page状態を未要求／待機／読込中／CPU常駐／GPU常駐／退避待ち／失敗などで明示し、重複要求をまとめる。
 - root／画面上の誤差改善が大きいpageを優先し、camera移動予測による先読みは余剰budget内に限定する。

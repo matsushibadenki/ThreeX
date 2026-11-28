@@ -24,6 +24,8 @@ pub struct AssetLoaderStats {
     pub pending: usize,
     pub reserved_payload_bytes: u64,
     pub reserved_manifest_bytes: u64,
+    pub reserved_decoded_manifest_bytes: u64,
+    pub cached_decoded_manifest_bytes: u64,
     pub queued: u64,
     pub completed: u64,
     pub failed: u64,
@@ -37,6 +39,8 @@ pub struct AssetLoaderStats {
 impl AssetLoaderStats {
     pub(crate) fn pending(&mut self, count: usize) {
         self.pending = count;
+        self.reserved_decoded_manifest_bytes =
+            count as u64 * threex_core::asset_pages::MAX_DECODED_MANIFEST_BYTES;
         self.reserved_payload_bytes = count as u64 * MAX_PAGE_BYTES;
         self.reserved_manifest_bytes =
             count as u64 * threex_core::hierarchy_asset::MAX_MANIFEST_BYTES as u64;

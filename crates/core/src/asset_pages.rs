@@ -54,7 +54,22 @@ pub struct AssetManifest {
 pub fn page_hash(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
+/// Maximum logical decoded storage reserved for one V1/V2 manifest.
+pub const MAX_DECODED_MANIFEST_BYTES: u64 = (size_of::<crate::lod_hierarchy::LodHierarchy>()
+    + crate::hierarchy_asset::MAX_NODES
+        * (size_of::<PageDescriptor>()
+            + size_of::<crate::lod_hierarchy::LodNode>()
+            + 4 * size_of::<usize>())) as u64;
+
 impl AssetManifest {
+    /// Decoded descriptor and hierarchy storage, excluding allocator overhead.
+    pub fn decoded_bytes(&self) -> u64 {
+        (self.pages.len() * size_of::<PageDescriptor>()) as u64
+            + self.hierarchy().map_or(0, |tree| {
+                size_of::<crate::lod_hierarchy::LodHierarchy>() as u64 + tree.heap_bytes()
+            })
+    }
+
     pub fn is_hierarchical(&self) -> bool {
         self.hierarchy.is_some()
     }

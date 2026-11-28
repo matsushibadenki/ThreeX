@@ -37,6 +37,9 @@ impl AssetReader {
         bytes[..HEADER_BYTES].copy_from_slice(&header);
         file.read_exact(&mut bytes[HEADER_BYTES..])?;
         let manifest = AssetManifest::decode(&bytes, expected)?;
+        if manifest.decoded_bytes() > threex_core::asset_pages::MAX_DECODED_MANIFEST_BYTES {
+            return Err(AssetPageError::Length.into());
+        }
         if file.metadata()?.len() != manifest.file_len() {
             return Err(AssetPageError::Length.into());
         }

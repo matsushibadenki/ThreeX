@@ -75,6 +75,16 @@ impl LodHierarchy {
         }
         Self { nodes }
     }
+    /// Heap capacity owned by the tree's node and child vectors.
+    pub fn heap_bytes(&self) -> u64 {
+        let nodes = self.nodes.capacity() * size_of::<LodNode>();
+        let children = self
+            .nodes
+            .iter()
+            .map(|node| node.children.capacity() * size_of::<usize>())
+            .sum::<usize>();
+        (nodes + children) as u64
+    }
     pub fn nodes(&self) -> &[LodNode] {
         &self.nodes
     }

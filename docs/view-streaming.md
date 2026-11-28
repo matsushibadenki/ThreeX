@@ -256,14 +256,15 @@ The Document worker reserves worst-case encoded manifest and payload bytes for
 all loader leases plus the root metadata cache. The remainder is available to
 asset page pools across the registry. The upload path checks the aggregate
 under the registry lock. Capacity rejection follows the existing root/proxy
-fallback. Detaching a surface returns its page capacity. Lowering the limit
+fallback. Detaching a native GPU surface returns its page capacity after submitted GPU work completes. Lowering the limit
 below reservations returns Capacity and preserves the current limit.
 
 Rust hosts can set the limit with `set_asset_memory_budget` and inspect the
 CPU reservation and GPU page bytes using `asset_memory_status`. This budget
 accounts for logical asset page bytes and encoded metadata reservations.
-Allocator overhead, decoded manifest structures, proxies, other renderer
-buffers and GPU memory pending driver retirement require separate accounting.
+Registration now also charges proxy buffers, the renderer manifest descriptors and
+hierarchy, and an allowance for the CPU LOD tree copy. Allocator overhead,
+temporary decode scratch and other renderer buffers require separate accounting.
 Custom native backends report their logical page pool via `asset_page_bytes`.
 
 日本語：既定128 MiBをsurface間で共有する。CPUローダーの最大予約を先に確保し、
@@ -271,3 +272,73 @@ Custom native backends report their logical page pool via `asset_page_bytes`.
 
 简体中文：原生surface共享默认128 MiB。先预留CPU加载器容量，余额分配给GPU资源页面。
 达到上限时采用现有回退路径，关闭surface后可复用页面容量。
+
+🟢 [Done] The registry includes per-surface registration bytes in aggregate
+admission, attachment and limit changes. When registration fits but a page
+does not, the bounds proxy can be registered through the normal fallback.
+When even registration cannot fit, the instance retains its scene geometry
+fallback. The status reports registration bytes separately.
+
+日本語：proxyバッファとrenderer側の展開済みLOD metadataを共有予算に計上する。
+登録枠だけ確保できる場合はbounds proxy、登録枠も不足する場合は既存のscene形状を使う。
+简体中文：共享预算计入代理缓冲区与渲染端解析后的LOD元数据。页面预算不足时使用包围盒代理，
+注册预算也不足时保留场景原有几何体。
+
+🟢 [Done] The CPU loader reservation includes a decoded manifest ceiling per lease
+and per root-cache slot. Each live lease also retains its encoded metadata and
+page payload allowances. The production disk reader checks the decoded manifest
+against the ceiling before returning it. Loader diagnostics expose active decoded
+reservations and the logical decoded footprint of cached entries. Arc sharing
+can make physical use lower than the conservative reservations.
+
+日本語：loader leaseとroot cacheの枠ごとに、展開済みmanifestの最大量を予約する。
+診断には処理中の予約量とcacheにある展開済みmetadataの論理サイズを表示する。
+简体中文：按加载租约与根缓存槽预留解析后清单的最大容量，并分别报告进行中的预留量与缓存逻辑大小。
+
+### Native GPU retirement
+
+🟢 [Done] Detach, replacement and registry clear transfer a removed GPU surface's
+asset page bytes and registration charge to `retiring_bytes`. The charge remains
+until the wgpu queue completion callback or device-loss notification. The registry
+polls completion without waiting when inspecting usage or making a budget decision.
+Registration includes CPU metadata, so holding that entire charge is conservative.
+A new upload follows the same proxy fallback while that charge is outstanding.
+
+日本語：取り外したGPU surfaceのasset予算は、送信済み処理の完了通知まで保持する。
+予算照会・次回の受付時に回収し、空いた分を再利用する。
+简体中文：移除GPU surface后保留资源预算，待已提交工作完成后在查询或申请时回收。
+
+The mock-backend integration controls completion explicitly and checks proxy
+fallback before completion and root admission afterward.
+
+🟢 [Done] The offscreen integration passed on Apple M4 Metal. It submits real
+root and proxy draw work and uses the production wgpu completion callback.
+A test gate defers observation of completion to exercise budget retention
+deterministically. Once the gate opens, the actual callback releases the charge
+and the second renderer admits and draws its root. Assertions cover the selected
+LOD and registry accounting.
+
+日本語：Apple M4 Metalでオフスクリーン描画を実行し、完了通知を観測するまではproxy、
+通知後は共有予算を再利用してrootが選ばれることを確認した。
+简体中文：在Apple M4 Metal上通过离屏测试，观察到GPU完成通知前保留代理，通知后复用预算并绘制根页面。
+
+### Independent Tauri windows
+
+🟢 [Done] The desktop smoke test passed on Apple M4 Metal using two independent
+Tauri `WebviewWindow` instances and the production `WgpuSurface` backend. It
+detaches and destroys the source window, confirms that the outstanding charge
+prevents root upload in the destination, and presents the destination's proxy
+frame. The test holds completion observation for 500 ms so the event loop can
+display that frame. It then observes the real wgpu callback, admits the root
+under the same limit, and presents a second frame. The test asserts page
+residency and successful presentation.
+
+日本語：独立した2枚のウインドウで、完了通知を観測するまでproxyをpresentし、
+通知後に同じ予算でrootを常駐させてpresentできることを確認した。
+简体中文：在两个独立窗口中验证完成通知前呈现代理，通知后复用预算并呈现根页面。
+
+Run from a logged-in macOS desktop session.
+
+```sh
+cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_retirement
+```

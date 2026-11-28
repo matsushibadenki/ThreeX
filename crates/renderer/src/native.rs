@@ -75,11 +75,22 @@ pub struct AssetDelivery {
 }
 /// A backend owns the surface and renderer, never a Document or Scene clone.
 pub trait SurfaceBackend: Send {
+    /// Polls completion of previously submitted GPU work after surface removal.
+    fn asset_retirement(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
+        None
+    }
+
     /// Logical bytes reserved by this backend's asset page pool.
     fn asset_page_bytes(&self) -> u64 {
         0
     }
 
+    fn asset_registration_bytes(&self) -> u64 {
+        0
+    }
+    fn new_asset_registration_bytes(&self, _manifest: &AssetManifest) -> u64 {
+        0
+    }
     fn asset_resident(&self, _reference: threex_core::AssetRef, _page: u32) -> bool {
         false
     }
@@ -109,11 +120,27 @@ pub struct AssetMemoryStatus {
     pub limit_bytes: u64,
     pub cpu_reserved_bytes: u64,
     pub gpu_page_bytes: u64,
+    pub registration_bytes: u64,
+    pub retiring_bytes: u64,
 }
 struct Targets {
     next: u64,
     memory: AssetMemoryStatus,
     entries: BTreeMap<u64, Target>,
+    retiring: Vec<RetiredAssets>,
+}
+struct RetiredAssets {
+    bytes: u64,
+    complete: Box<dyn Fn() -> bool + Send>,
+}
+
+impl AssetMemoryStatus {
+    fn total_bytes(self) -> u64 {
+        self.cpu_reserved_bytes
+            .saturating_add(self.gpu_page_bytes)
+            .saturating_add(self.registration_bytes)
+            .saturating_add(self.retiring_bytes)
+    }
 }
 impl Default for Targets {
     fn default() -> Self {
@@ -123,17 +150,41 @@ impl Default for Targets {
                 limit_bytes: 128 * 1024 * 1024,
                 cpu_reserved_bytes: 0,
                 gpu_page_bytes: 0,
+                registration_bytes: 0,
+                retiring_bytes: 0,
             },
             entries: BTreeMap::new(),
+            retiring: Vec::new(),
         }
     }
 }
 impl Targets {
-    fn memory_status(&self) -> AssetMemoryStatus {
+    fn retire(&mut self, target: Target) {
+        let bytes = target
+            .backend
+            .asset_page_bytes()
+            .saturating_add(target.backend.asset_registration_bytes());
+        if bytes > 0
+            && let Some(complete) = target.backend.asset_retirement()
+        {
+            self.retiring.push(RetiredAssets { bytes, complete });
+        }
+    }
+
+    fn memory_status(&mut self) -> AssetMemoryStatus {
+        self.retiring.retain(|entry| !(entry.complete)());
+
         AssetMemoryStatus {
             gpu_page_bytes: self.entries.values().fold(0u64, |sum, target| {
                 sum.saturating_add(target.backend.asset_page_bytes())
             }),
+            registration_bytes: self.entries.values().fold(0u64, |sum, target| {
+                sum.saturating_add(target.backend.asset_registration_bytes())
+            }),
+            retiring_bytes: self
+                .retiring
+                .iter()
+                .fold(0u64, |sum, entry| sum.saturating_add(entry.bytes)),
             ..self.memory
         }
     }
@@ -159,11 +210,7 @@ impl NativeSurfaces {
     pub fn set_asset_memory_budget(&self, limit_bytes: u64) -> Result<(), SurfaceFailure> {
         let mut targets = self.0.lock().map_err(|_| SurfaceFailure::Poisoned)?;
         let usage = targets.memory_status();
-        if usage
-            .cpu_reserved_bytes
-            .saturating_add(usage.gpu_page_bytes)
-            > limit_bytes
-        {
+        if usage.total_bytes() > limit_bytes {
             return Err(SurfaceFailure::Capacity);
         }
         targets.memory.limit_bytes = limit_bytes;
@@ -174,7 +221,12 @@ impl NativeSurfaces {
     pub fn reserve_asset_loader_memory(&self, bytes: u64) -> Result<(), SurfaceFailure> {
         let mut targets = self.0.lock().map_err(|_| SurfaceFailure::Poisoned)?;
         let usage = targets.memory_status();
-        if bytes.saturating_add(usage.gpu_page_bytes) > usage.limit_bytes {
+        if bytes
+            .saturating_add(usage.gpu_page_bytes)
+            .saturating_add(usage.registration_bytes)
+            .saturating_add(usage.retiring_bytes)
+            > usage.limit_bytes
+        {
             return Err(SurfaceFailure::Capacity);
         }
         targets.memory.cpu_reserved_bytes = bytes;
@@ -233,17 +285,21 @@ impl NativeSurfaces {
         if let Some(failure) = target.failed {
             return Err(failure);
         }
+        let registration = target.backend.new_asset_registration_bytes(&manifest);
+        let registered_total = usage.total_bytes().saturating_add(registration);
+        if registered_total > usage.limit_bytes {
+            return Ok(AssetDelivery {
+                changed: false,
+                ready: false,
+                failure: Some(PageFailure::Capacity),
+            });
+        }
         let page = page.and_then(|page| {
             if target.backend.asset_resident(manifest.reference(), level)
-                || usage
-                    .cpu_reserved_bytes
-                    .saturating_add(usage.gpu_page_bytes)
-                    .saturating_add(page.byte_len())
-                    <= usage.limit_bytes
+                || registered_total.saturating_add(page.byte_len()) <= usage.limit_bytes
             {
                 Ok(page)
             } else {
-                // Deliver capacity failure through the normal proxy/fallback path.
                 Err(PageFailure::Capacity)
             }
         });
@@ -292,14 +348,10 @@ impl NativeSurfaces {
             return Err(SurfaceFailure::Capacity);
         }
         let usage = targets.memory_status();
-        let previous = targets
-            .entries
-            .get(&id)
-            .map_or(0, |target| target.backend.asset_page_bytes());
         if usage
-            .cpu_reserved_bytes
-            .saturating_add(usage.gpu_page_bytes.saturating_sub(previous))
+            .total_bytes()
             .saturating_add(backend.asset_page_bytes())
+            .saturating_add(backend.asset_registration_bytes())
             > usage.limit_bytes
         {
             return Err(SurfaceFailure::Capacity);
@@ -311,7 +363,7 @@ impl NativeSurfaces {
         if width > 0 && height > 0 {
             backend.configure(width, height)?;
         }
-        targets.entries.insert(
+        if let Some(old) = targets.entries.insert(
             id,
             Target {
                 generation,
@@ -320,7 +372,9 @@ impl NativeSurfaces {
                 failed: None,
                 backend,
             },
-        );
+        ) {
+            targets.retire(old);
+        }
         targets.next = generation;
         Ok(SurfaceHandle { id, generation })
     }
@@ -336,7 +390,8 @@ impl NativeSurfaces {
             .filter(|t| t.generation == request.handle.generation)
             .ok_or(SurfaceFailure::Stale)?;
         if matches!(request.op, SurfaceOp::Detach) {
-            targets.entries.remove(&request.handle.id);
+            let removed = targets.entries.remove(&request.handle.id).unwrap();
+            targets.retire(removed);
             return Ok(FrameStatus::Detached);
         }
         if let Some(failure) = target.failed {
@@ -413,15 +468,15 @@ impl NativeSurfaces {
         {
             return Err(SurfaceFailure::Stale);
         }
-        targets.entries.remove(&handle.id);
+        let removed = targets.entries.remove(&handle.id).unwrap();
+        targets.retire(removed);
         Ok(())
     }
     pub fn clear(&self) -> Result<(), SurfaceFailure> {
-        self.0
-            .lock()
-            .map_err(|_| SurfaceFailure::Poisoned)?
-            .entries
-            .clear();
+        let mut targets = self.0.lock().map_err(|_| SurfaceFailure::Poisoned)?;
+        for (_, target) in std::mem::take(&mut targets.entries) {
+            targets.retire(target);
+        }
         Ok(())
     }
 }
@@ -509,7 +564,57 @@ impl WgpuSurface {
         })
     }
 }
+fn registration_bytes(manifest: &AssetManifest) -> u64 {
+    // Reserve a copy of the hierarchy for CPU LOD planning, including the tiny V1 tree.
+    let planner = manifest.hierarchy().map_or(
+        (2 * size_of::<threex_core::lod_hierarchy::LodNode>() + size_of::<usize>()) as u64,
+        |tree| tree.heap_bytes(),
+    );
+    // The proxy uses the same Box vertex/index layout as MeshBuffers::new.
+    const PROXY_BYTES: u64 = 8 * 12 + 36 * 2;
+    manifest.decoded_bytes() + planner + PROXY_BYTES
+}
+
+fn submitted_asset_work(
+    renderer: &Renderer,
+    lost: Arc<AtomicBool>,
+) -> Box<dyn Fn() -> bool + Send> {
+    let device = renderer.device.clone();
+    let completed = Arc::new(AtomicBool::new(false));
+    let signal = completed.clone();
+    renderer
+        .queue
+        .on_submitted_work_done(move || signal.store(true, Ordering::Release));
+    Box::new(move || {
+        let _ = device.poll(wgpu::PollType::Poll);
+        completed.load(Ordering::Acquire) || lost.load(Ordering::Acquire)
+    })
+}
+
 impl SurfaceBackend for WgpuSurface {
+    fn asset_retirement(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
+        Some(submitted_asset_work(&self.renderer, self.lost.clone()))
+    }
+    fn asset_registration_bytes(&self) -> u64 {
+        self.renderer
+            .asset_manifests
+            .values()
+            .map(|(manifest, _)| registration_bytes(manifest))
+            .sum()
+    }
+
+    fn new_asset_registration_bytes(&self, manifest: &AssetManifest) -> u64 {
+        if self
+            .renderer
+            .asset_manifests
+            .contains_key(&manifest.reference())
+        {
+            0
+        } else {
+            registration_bytes(manifest)
+        }
+    }
+
     fn asset_page_bytes(&self) -> u64 {
         self.renderer.asset_page_status().reserved_bytes
     }
@@ -823,5 +928,163 @@ mod tests {
         );
         let (new, _) = attach(&m, 1);
         assert_ne!(h, new);
+    }
+}
+
+#[cfg(test)]
+mod gpu_retirement_tests {
+    use super::*;
+
+    struct OffscreenBackend {
+        renderer: Renderer,
+        observe_completion: Arc<AtomicBool>,
+    }
+
+    impl SurfaceBackend for OffscreenBackend {
+        fn asset_page_bytes(&self) -> u64 {
+            self.renderer.asset_page_status().reserved_bytes
+        }
+
+        fn asset_retirement(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
+            let complete = submitted_asset_work(&self.renderer, Arc::default());
+            let observe = self.observe_completion.clone();
+            Some(Box::new(move || {
+                observe.load(Ordering::Acquire) && complete()
+            }))
+        }
+
+        fn configure(&mut self, _: u32, _: u32) -> Result<(), SurfaceFailure> {
+            Ok(())
+        }
+
+        fn draw(&mut self, _: &Scene, _: &[f32; 16]) -> Result<(), AcquireFailure> {
+            Ok(())
+        }
+
+        fn upload_asset(
+            &mut self,
+            document: &Document,
+            entity: u32,
+            manifest: AssetManifest,
+            level: u32,
+            page: Result<ValidatedPage, PageFailure>,
+        ) -> Result<AssetDelivery, SurfaceFailure> {
+            let result =
+                match self
+                    .renderer
+                    .request_asset_page(document, entity, manifest.clone(), level)
+                {
+                    Ok(PageAdmission::Resident(_)) => Ok(()),
+                    Ok(PageAdmission::Load(request)) => self
+                        .renderer
+                        .complete_asset_page(document, request, page)
+                        .map(|_| ()),
+                    Err(error) => Err(error),
+                };
+            let lod = self.renderer.asset_pages.select(&manifest, false).lod;
+            assert_eq!(
+                lod,
+                if result.is_ok() {
+                    crate::asset_pages::Lod::Root
+                } else {
+                    crate::asset_pages::Lod::BoundsProxy
+                }
+            );
+            let texture = self
+                .renderer
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: 32,
+                        height: 32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+            let vp: [f32; 16] = bytemuck::cast(threex_core::identity());
+            self.renderer.render(
+                document.scene(),
+                &texture.create_view(&Default::default()),
+                32,
+                32,
+                &vp,
+            );
+            Ok(AssetDelivery {
+                changed: true,
+                ready: result.is_ok(),
+                failure: result.err(),
+            })
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a hardware GPU adapter"]
+    fn hardware_retirement_reuses_budget_after_callback() {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::default();
+            let adapter = instance
+                .request_adapter(&Default::default())
+                .await
+                .expect("hardware GPU adapter");
+            assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+            let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+            let observe = Arc::new(AtomicBool::new(false));
+            let backend = || {
+                Box::new(OffscreenBackend {
+                    renderer: Renderer::new(
+                        device.clone(),
+                        queue.clone(),
+                        wgpu::TextureFormat::Rgba8Unorm,
+                    ),
+                    observe_completion: observe.clone(),
+                })
+            };
+            let (manifest, bytes) = crate::asset_pages::tests::fixture();
+            let document = crate::asset_pages::tests::document(manifest.reference());
+            let surfaces = NativeSurfaces::default();
+            let first = surfaces.attach(1, backend(), 32, 32).unwrap();
+            let second = surfaces.attach(2, backend(), 32, 32).unwrap();
+            let upload = |target| {
+                surfaces
+                    .upload_asset(
+                        &document,
+                        target,
+                        1,
+                        manifest.clone(),
+                        0,
+                        manifest
+                            .decode_page(0, bytes[0].clone())
+                            .map_err(|_| PageFailure::InvalidPage),
+                    )
+                    .unwrap()
+            };
+            surfaces
+                .set_asset_memory_budget(manifest.page(0).unwrap().length)
+                .unwrap();
+            assert!(upload(first).ready);
+            surfaces.detach(first).unwrap();
+            assert!(surfaces.asset_memory_status().unwrap().retiring_bytes > 0);
+            assert_eq!(upload(second).failure, Some(PageFailure::Capacity));
+            observe.store(true, Ordering::Release);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while surfaces.asset_memory_status().unwrap().retiring_bytes > 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "GPU work completion timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(upload(second).ready);
+            assert_eq!(
+                surfaces.asset_memory_status().unwrap().gpu_page_bytes,
+                manifest.page(0).unwrap().length
+            );
+        });
     }
 }

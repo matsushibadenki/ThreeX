@@ -13,3 +13,10 @@ serde_json = "1"
 tokio = { version = "1", features = ["sync"] }
 [dev-dependencies]
 tauri = { version = "=2.12.1", default-features = false, features = ["test", "unstable"] }
+
+[features]
+native-gpu-smoke = ["tauri/wry"]
+
+[[example]]
+name = "window_retirement"
+required-features = ["native-gpu-smoke"]
