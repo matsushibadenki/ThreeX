@@ -340,6 +340,7 @@ impl TexturedScene {
         width: u32,
         height: u32,
         quality: crate::adaptive_quality::QualityStep,
+        mip_bias: usize,
     ) {
         let read_limit = quality.mip_read_limit(self.read_limit);
         let mut pixels = BTreeMap::<u64, f32>::new();
@@ -358,7 +359,9 @@ impl TexturedScene {
         for &(id, size) in &priority {
             let m = self.materials.get_mut(&id).unwrap();
             let [w, h] = m.layout.size(0).unwrap();
-            let ideal = ((w.max(h) as f32 / size).log2().floor().max(0.) as usize).min(m.desired);
+            let ideal = ((w.max(h) as f32 / size).log2().floor().max(0.) as usize)
+                .saturating_add(mip_bias)
+                .min(m.desired);
             for level in ideal..m.desired {
                 let bytes = m.layout.bytes(level).unwrap();
                 let dimensions = m.layout.size(level).unwrap();
@@ -376,8 +379,22 @@ impl TexturedScene {
         }
         let mut read = read_limit;
         for m in self.materials.values_mut() {
+            // Reserve desired pages first; spare capacity can retain one intermediate
+            // fallback while a finer page is pending.
+            let (resident, _) = m.mips.select(m.desired).unwrap();
+            let keep = if resident > m.desired && resident < m.layout.count() - 1 {
+                let bytes = m.layout.bytes(resident).unwrap();
+                if bytes <= available {
+                    available -= bytes;
+                    Some(resident)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for level in 0..m.layout.count() - 1 {
-                if level != m.desired && m.mips.evict_detail(level) {
+                if level != m.desired && Some(level) != keep && m.mips.evict_detail(level) {
                     m.bind = None;
                 }
             }
@@ -617,6 +634,17 @@ impl crate::Renderer {
         self.document_textures = Some(next);
     }
 
+    /// Mip bound by the last frame for a Document material, if registered.
+    pub fn document_drawn_mip(&self, index: usize) -> Option<usize> {
+        let (&id, _) = self
+            .document_textures
+            .as_ref()?
+            .materials
+            .iter()
+            .find(|(_, entry)| entry.index == index)?;
+        self.textured.as_ref()?.drawn_mip(id)
+    }
+
     pub fn take_document_mips(&mut self) -> Vec<NativeMipRequest> {
         let Some(state) = &self.document_textures else {
             return Vec::new();
@@ -850,8 +878,8 @@ mod tests {
         let large = renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
-                width: 2048,
-                height: 2048,
+                width: 3072,
+                height: 3072,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -938,7 +966,7 @@ mod tests {
         }
         low.sort_by(f64::total_cmp);
         high.sort_by(f64::total_cmp);
-        let target = low[4] + (high[4] - low[4]) * 0.55;
+        let target = low[4] + (high[4] - low[4]) * 0.65;
         println!(
             "GPU medians: light {:.3} ms, heavy {:.3} ms, target {:.3} ms",
             low[4] / 1e6,

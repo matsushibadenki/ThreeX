@@ -24,3 +24,7 @@ required-features = ["native-gpu-smoke"]
 [[example]]
 name = "window_adaptive_quality"
 required-features = ["native-gpu-smoke"]
+
+[[example]]
+name = "window_interaction_quality"
+required-features = ["native-gpu-smoke"]

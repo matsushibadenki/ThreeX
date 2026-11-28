@@ -9,6 +9,7 @@ use threex_core::{
     texture_mips::{MipDescriptor, MipError, MipLayout, TexturedVertex},
 };
 use threex_renderer::{
+    QualityProfile,
     asset_pages::PageFailure,
     native::{SurfaceBackend, WgpuSurface},
     streaming::RequestBudget,
@@ -188,7 +189,54 @@ fn summary(name: &str, samples: &[f64], size: (u32, u32)) {
     );
 }
 
-fn run(mut surfaces: [WgpuSurface; 2], size: (u32, u32), stress: Duration) {
+fn compare_profiles(
+    surface: &mut WgpuSurface,
+    doc: &Document,
+    manifest: &AssetManifest,
+    texture: u64,
+    size: (u32, u32),
+) {
+    frame(surface, doc, texture, true);
+    println!(
+        "Detected native profile: {:?}",
+        surface.renderer_mut().quality_profile()
+    );
+    surface.set_adaptive_quality(None);
+    let profiles = [
+        QualityProfile::Standard,
+        QualityProfile::Battery,
+        QualityProfile::LowPower,
+        QualityProfile::SustainedLoad,
+    ];
+    for index in [0, 1, 2, 3, 3, 2, 1, 0] {
+        let profile = profiles[index];
+        surface.set_quality_profile_override(Some(profile));
+        measure(surface, doc, texture, true, WARMUP);
+        let samples = measure(surface, doc, texture, true, TRIAL);
+        let renderer = surface.renderer_mut();
+        let actual = renderer.rendered_size();
+        let factor = [8, 8, 4, 4][index];
+        assert_eq!(actual, (size.0 * factor / 8, size.1 * factor / 8));
+        assert_eq!(renderer.quality_profile(), profile);
+        assert_eq!(
+            renderer.geometry_prefetch_budget(FULL_BUDGET).requests,
+            FULL_BUDGET.requests >> index
+        );
+        assert!(surface.asset_resident(manifest.reference(), 0));
+        assert!(!surface.asset_resident(manifest.reference(), 1));
+        summary(&format!("profile={profile:?}"), &samples, actual);
+    }
+    println!("PASS profiles: all four floors presented, root LOD and coarse mip retained");
+}
+
+fn run(
+    mut surfaces: [WgpuSurface; 2],
+    size: (u32, u32),
+    stress: Duration,
+    adjacent_only: bool,
+    boundary: bool,
+    profiles: bool,
+) {
     let (doc, manifest, root) = geometry();
     let textures = surfaces.each_mut().map(|surface| {
         surface.configure(size.0, size.1).unwrap();
@@ -197,38 +245,47 @@ fn run(mut surfaces: [WgpuSurface; 2], size: (u32, u32), stress: Duration) {
     surfaces[0].renderer_mut().set_dynamic_resolution(false);
     surfaces[1].renderer_mut().set_dynamic_resolution(true);
     println!("Metal native output={}x{}", size.0, size.1);
-    for index in [0, 1, 1, 0] {
-        let surface = &mut surfaces[index];
-        let texture = textures[index];
-        // Force the same bottom LOD/streaming tier on both windows to isolate resolution.
-        assert!(surface.set_adaptive_quality(Some(Duration::from_nanos(1))));
-        measure(surface, &doc, texture, true, WARMUP);
-        assert_eq!(
-            surface
-                .renderer_mut()
-                .geometry_prefetch_budget(FULL_BUDGET)
-                .requests,
-            4
-        );
-        let size = surface.renderer_mut().rendered_size();
-        let samples = measure(surface, &doc, texture, true, TRIAL);
-        summary(
-            if index == 0 {
-                "resolution-off"
-            } else {
-                "resolution-on"
-            },
-            &samples,
-            size,
-        );
-        assert!(surface.asset_resident(manifest.reference(), 0));
-        assert!(!surface.asset_resident(manifest.reference(), 1));
+    if profiles {
+        compare_profiles(&mut surfaces[1], &doc, &manifest, textures[1], size);
+        return;
     }
-    assert_eq!(surfaces[0].renderer_mut().rendered_size(), size);
-    assert_eq!(
-        surfaces[1].renderer_mut().rendered_size(),
-        (size.0 / 2, size.1 / 2)
-    );
+    for surface in &mut surfaces {
+        surface.set_quality_profile_override(Some(QualityProfile::Standard));
+    }
+    if !adjacent_only {
+        for index in [0, 1, 1, 0] {
+            let surface = &mut surfaces[index];
+            let texture = textures[index];
+            // Force the same bottom LOD/streaming tier on both windows to isolate resolution.
+            assert!(surface.set_adaptive_quality(Some(Duration::from_nanos(1))));
+            measure(surface, &doc, texture, true, WARMUP);
+            assert_eq!(
+                surface
+                    .renderer_mut()
+                    .geometry_prefetch_budget(FULL_BUDGET)
+                    .requests,
+                4
+            );
+            let size = surface.renderer_mut().rendered_size();
+            let samples = measure(surface, &doc, texture, true, TRIAL);
+            summary(
+                if index == 0 {
+                    "resolution-off"
+                } else {
+                    "resolution-on"
+                },
+                &samples,
+                size,
+            );
+            assert!(surface.asset_resident(manifest.reference(), 0));
+            assert!(!surface.asset_resident(manifest.reference(), 1));
+        }
+        assert_eq!(surfaces[0].renderer_mut().rendered_size(), size);
+        assert_eq!(
+            surfaces[1].renderer_mut().rendered_size(),
+            (size.0 / 2, size.1 / 2)
+        );
+    }
 
     let surface = &mut surfaces[1];
     let texture = textures[1];
@@ -244,7 +301,12 @@ fn run(mut surfaces: [WgpuSurface; 2], size: (u32, u32), stress: Duration) {
             .renderer_mut()
             .set_adaptive_quality_prediction(prediction);
         stress_test(
-            surface, &doc, &manifest, texture, stress, budget_ms, prediction,
+            surface,
+            &doc,
+            &manifest,
+            texture,
+            stress,
+            (budget_ms, prediction, boundary),
         );
     }
 }
@@ -255,8 +317,7 @@ fn stress_test(
     manifest: &AssetManifest,
     texture: u64,
     stress: Duration,
-    budget_ms: f64,
-    prediction: bool,
+    (budget_ms, prediction, boundary): (f64, bool, bool),
 ) {
     let start = Instant::now();
     let mut changes = 0;
@@ -270,7 +331,11 @@ fn stress_test(
     let mut last_change: Option<Instant> = None;
     let mut shortest = Duration::MAX;
     while start.elapsed() < stress {
-        let phase = start.elapsed().as_secs() / 5;
+        let phase = if boundary {
+            0
+        } else {
+            start.elapsed().as_secs() / 5
+        };
         if phases != phase + 1 {
             println!("phase={phase} cap={previous} changes={changes}");
             phases = phase + 1;
@@ -278,7 +343,13 @@ fn stress_test(
         }
         // Short pulses are layered onto sustained five-second changes in load.
         let pulse = frames.is_multiple_of(8);
-        let heavy = phase.is_multiple_of(2) != pulse;
+        // Controlled boundary: the upper tier keeps a wider projected workload.
+        // This models a visible detail cut that becomes expensive when restored.
+        let heavy = if boundary {
+            previous == FULL_BUDGET.requests
+        } else {
+            phase.is_multiple_of(2) != pulse
+        };
         frame(surface, doc, texture, heavy);
         frames += 1;
         let step = surface
@@ -301,17 +372,17 @@ fn stress_test(
         }
     }
     assert!(
-        lowest < 32 && recovered,
+        lowest < 32 && (boundary || recovered),
         "lowest={lowest} recovered={recovered} changes={changes}"
     );
     assert!(
-        changes <= phases * 4,
+        boundary || changes <= phases * 4,
         "quality changes={changes}, phases={phases}"
     );
     assert!(surface.asset_resident(manifest.reference(), 0));
     assert!(!surface.asset_resident(manifest.reference(), 1));
     println!(
-        "PASS prediction={prediction} reversals={reversals} stress={:.1}s target={budget_ms:.3}ms frames={frames} phases={phases} quality_changes={changes} shortest_gap_ms={:.1} LOD=root mip=coarse",
+        "PASS prediction={prediction} boundary={boundary} reversals={reversals} stress={:.1}s target={budget_ms:.3}ms frames={frames} phases={phases} quality_changes={changes} shortest_gap_ms={:.1} LOD=root mip=coarse",
         start.elapsed().as_secs_f64(),
         shortest.as_secs_f64() * 1000.
     );
@@ -323,6 +394,9 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(60_u64)
         .max(10);
+    let boundary = std::env::args().any(|arg| arg == "--boundary");
+    let profiles = std::env::args().any(|arg| arg == "--profiles");
+    let adjacent_only = boundary || std::env::args().any(|arg| arg == "--adjacent-only");
     tauri::Builder::default()
         .setup(move |app| {
             let windows = ["resolution-off", "resolution-on"].map(|label| {
@@ -356,6 +430,9 @@ fn main() {
                         surfaces,
                         (size.width, size.height),
                         Duration::from_secs(seconds),
+                        adjacent_only,
+                        boundary,
+                        profiles,
                     )
                 }));
                 handle.exit(if result.is_ok() { 0 } else { 1 });

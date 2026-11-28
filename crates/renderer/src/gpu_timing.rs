@@ -94,13 +94,13 @@ impl GpuTiming {
         })
     }
 
-    pub fn submitted(&mut self, queue: &wgpu::Queue) {
+    pub fn submitted(&mut self, queue: &wgpu::Queue) -> bool {
         if self.pending.is_some() || self.work_done.is_some() {
-            return;
+            return false;
         }
         if self.overflow.replace(false) {
             self.stages.get_mut().clear();
-            return;
+            return false;
         }
         if !self.stages.get_mut().is_empty() {
             let (send, receive) = mpsc::channel();
@@ -108,7 +108,9 @@ impl GpuTiming {
                 let _ = send.send(());
             });
             self.work_done = Some(receive);
+            return true;
         }
+        false
     }
 
     fn resolve(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {

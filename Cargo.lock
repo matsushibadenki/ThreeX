@@ -3546,7 +3546,10 @@ name = "threex-renderer"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "core-foundation",
  "naga",
+ "objc2",
+ "objc2-foundation",
  "pollster",
  "threex-core",
  "wgpu",

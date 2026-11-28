@@ -595,10 +595,10 @@ impl Service {
         &mut self,
         request: &threex_renderer::native::SurfaceRequest,
     ) -> Result<threex_renderer::native::FrameStatus, threex_renderer::native::SurfaceFailure> {
-        use threex_renderer::native::{FrameStatus, SurfaceOp};
+        use threex_renderer::native::FrameStatus;
         let document = self.owner.document();
         let target = request.handle;
-        if matches!(request.op, SurfaceOp::Draw { .. }) {
+        if request.op.is_draw() {
             self.surfaces.sync_document_textures(target, document);
         }
         let status = self.surfaces.execute(document.scene(), request)?;

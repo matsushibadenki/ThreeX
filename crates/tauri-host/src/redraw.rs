@@ -5,7 +5,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use threex_renderer::native::{FrameStatus, SurfaceHandle, SurfaceOp, SurfaceRequest};
+use threex_renderer::native::{
+    FrameStatus, InteractionQuality, SurfaceHandle, SurfaceOp, SurfaceRequest,
+};
+
+const REFINEMENT_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedrawStatus {
@@ -26,6 +30,8 @@ struct View {
     dirty: bool,
     busy: bool,
     camera: [u32; 16],
+    quality: Option<InteractionQuality>,
+    refine_at: Option<Instant>,
     epoch: u64,
     retries: u8,
     deadline: Option<Instant>,
@@ -40,6 +46,36 @@ impl View {
         self.retries = 0;
         self.deadline = None;
     }
+    fn interaction(&mut self) {
+        if self.quality.is_some() {
+            self.quality = Some(InteractionQuality::Interactive);
+            self.refine_at = Some(Instant::now() + REFINEMENT_INTERVAL);
+        }
+    }
+
+    fn refinement_deadline(&self) -> Option<Instant> {
+        if self.closing
+            || self.suspended
+            || self.size.0 == 0
+            || self.size.1 == 0
+            || self.error.is_some()
+        {
+            return None;
+        }
+        self.refine_at
+    }
+
+    fn advance_quality(&mut self, now: Instant) {
+        if self.refinement_deadline().is_some_and(|at| at <= now) {
+            self.quality = Some(match self.quality.unwrap() {
+                InteractionQuality::Interactive => InteractionQuality::Refining,
+                _ => InteractionQuality::Settled,
+            });
+            self.refine_at = None;
+            self.invalidate();
+        }
+    }
+
     fn op(&self) -> Option<SurfaceOp> {
         if self.busy {
             return None;
@@ -63,8 +99,14 @@ impl View {
             return Some(SurfaceOp::Resume);
         }
         if self.dirty && !self.suspended && self.size.0 > 0 && self.size.1 > 0 {
-            return Some(SurfaceOp::Draw {
-                camera: self.camera,
+            return Some(match self.quality {
+                Some(quality) => SurfaceOp::DrawWithQuality {
+                    camera: self.camera,
+                    quality,
+                },
+                None => SurfaceOp::Draw {
+                    camera: self.camera,
+                },
             });
         }
         None
@@ -72,7 +114,7 @@ impl View {
     fn status(&self) -> RedrawStatus {
         RedrawStatus {
             busy: self.busy,
-            pending: self.op().is_some() || self.busy,
+            pending: self.op().is_some() || self.busy || self.refinement_deadline().is_some(),
             presented: self.presented,
             attempts: self.attempts,
             last_error: self.error.clone(),
@@ -176,20 +218,13 @@ impl Scheduler {
         }
         self.join.lock().ok().and_then(|mut j| j.take())
     }
-    pub fn register(
-        &self,
-        label: &str,
-        handle: SurfaceHandle,
-        size: (u32, u32),
-    ) -> Result<RedrawHandle, ErrorDto> {
-        self.register_size(label, handle, size, size)
-    }
     fn register_size(
         &self,
         label: &str,
         handle: SurfaceHandle,
         configured: (u32, u32),
         desired: (u32, u32),
+        progressive: bool,
     ) -> Result<RedrawHandle, ErrorDto> {
         let mut state = self
             .shared
@@ -222,6 +257,8 @@ impl Scheduler {
                     dirty: true,
                     busy: false,
                     camera,
+                    quality: progressive.then_some(InteractionQuality::Settled),
+                    refine_at: None,
                     epoch: 0,
                     retries: 0,
                     deadline: None,
@@ -247,14 +284,20 @@ impl Scheduler {
             handle,
         })
     }
-    pub fn replacement(&self, label: &str, handle: SurfaceHandle, size: (u32, u32)) {
+    pub fn replacement(
+        &self,
+        label: &str,
+        handle: SurfaceHandle,
+        size: (u32, u32),
+        progressive: bool,
+    ) {
         let registered = self
             .shared
             .state
             .lock()
             .is_ok_and(|s| s.views.contains_key(label));
         if registered {
-            let _ = self.register(label, handle, size);
+            let _ = self.register_size(label, handle, size, size, progressive);
         }
     }
     pub fn camera(
@@ -317,7 +360,11 @@ impl RedrawHandle {
             return Err(ErrorDto::host("invalid_request", Locale::En));
         }
         self.update(|v| {
-            v.camera = camera.map(f32::to_bits);
+            let camera = camera.map(f32::to_bits);
+            if v.camera != camera {
+                v.camera = camera;
+                v.interaction();
+            }
             v.invalidate();
         })?;
         if let Some(code) = self.status().and_then(|s| s.last_error) {
@@ -329,6 +376,7 @@ impl RedrawHandle {
         self.update(|v| {
             if v.size != (width, height) {
                 v.size = (width, height);
+                v.interaction();
                 if v.error.as_deref() == Some("surface_size") {
                     v.error = None;
                 }
@@ -389,7 +437,7 @@ impl RedrawHandle {
                 s.views
                     .get(&self.label)
                     .filter(|v| v.handle == self.handle)
-                    .is_some_and(|v| v.busy || v.op().is_some())
+                    .is_some_and(|v| v.status().pending)
             })
             .unwrap();
         !timeout.timed_out() || state.stopped
@@ -409,6 +457,9 @@ impl Shared {
                 return None;
             }
             let now = Instant::now();
+            for view in state.views.values_mut() {
+                view.advance_quality(now);
+            }
             let mut candidates: Vec<_> = state
                 .views
                 .iter()
@@ -428,7 +479,7 @@ impl Shared {
                 let v = state.views.get_mut(&label).unwrap();
                 let op = v.op().unwrap();
                 v.busy = true;
-                if matches!(op, SurfaceOp::Draw { .. }) {
+                if op.is_draw() {
                     v.dirty = false;
                     v.attempts += 1;
                 }
@@ -442,8 +493,11 @@ impl Shared {
             let delay = state
                 .views
                 .values()
-                .filter(|v| v.op().is_some())
-                .filter_map(|v| v.deadline)
+                .flat_map(|v| {
+                    [v.op().and(v.deadline), v.refinement_deadline()]
+                        .into_iter()
+                        .flatten()
+                })
                 .min()
                 .map(|d| d.saturating_duration_since(now));
             state = if let Some(delay) = delay {
@@ -532,7 +586,7 @@ impl Shared {
                 state.views.remove(&plan.label);
             }
             Err(e) if e.code == "queue_full" => {
-                if matches!(plan.op, SurfaceOp::Draw { .. }) {
+                if plan.op.is_draw() {
                     v.dirty = true;
                 }
                 v.deadline = Some(Instant::now() + Duration::from_millis(8));
@@ -549,9 +603,15 @@ impl Shared {
                 SurfaceOp::Resize { width, height } => v.applied_size = (width, height),
                 SurfaceOp::Suspend => v.applied_suspended = true,
                 SurfaceOp::Resume => v.applied_suspended = false,
-                SurfaceOp::Draw { .. } => {
+                SurfaceOp::Draw { .. } | SurfaceOp::DrawWithQuality { .. } => {
                     if status == FrameStatus::Presented {
                         v.presented += 1;
+                        if v.quality == Some(InteractionQuality::Refining)
+                            && v.refine_at.is_none()
+                            && !v.closing
+                        {
+                            v.refine_at = Some(Instant::now() + REFINEMENT_INTERVAL);
+                        }
                         v.retries = 0;
                         v.deadline = None;
                     } else if matches!(status, FrameStatus::Timeout | FrameStatus::Reconfigure)
@@ -599,8 +659,13 @@ impl IpcHost {
             .surfaces
             .size(handle)
             .map_err(|e| surface::failure(e, Locale::En))?;
-        self.scheduler
-            .register_size(label, handle, configured, (width, height))
+        self.scheduler.register_size(
+            label,
+            handle,
+            configured,
+            (width, height),
+            self.surfaces.supports_interaction_quality(handle),
+        )
     }
     /// Installs a real native callback with a weak, generation-checked scheduler handle.
     pub fn bind_native_window<R: Runtime>(

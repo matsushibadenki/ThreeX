@@ -26,6 +26,10 @@ use mesh_resources::{MeshBudget, MeshBudgetStatus, MeshCache};
 use resource_handles::ResourceHandle;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
+#[cfg(not(target_arch = "wasm32"))]
+mod power_quality;
+#[cfg(not(target_arch = "wasm32"))]
+pub use power_quality::QualityProfile;
 use threex_core::{GeometryKind, Instance, Scene, SceneStamp};
 struct MeshBuffers {
     vertices: wgpu::Buffer,
@@ -119,6 +123,12 @@ pub struct Renderer {
     gpu_timing_requested: bool,
     latest_gpu_timing: Option<GpuFrameTiming>,
     adaptive_quality: Option<adaptive_quality::AdaptiveQuality>,
+    interaction_level: u8,
+    #[cfg(not(target_arch = "wasm32"))]
+    power_quality: Option<power_quality::PowerQuality>,
+    #[cfg(not(target_arch = "wasm32"))]
+    timing_profile: QualityProfile,
+    timing_interactive: bool,
     render_scale: Option<render_scale::RenderScale>,
     dynamic_resolution: bool,
     cluster_lod: Option<cluster_lod::ClusterLod>,
@@ -284,6 +294,12 @@ impl Renderer {
             gpu_timing_requested: false,
             latest_gpu_timing: None,
             adaptive_quality: None,
+            interaction_level: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            power_quality: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            timing_profile: QualityProfile::Standard,
+            timing_interactive: false,
             render_scale: None,
             dynamic_resolution: true,
             cluster_lod,
@@ -678,10 +694,31 @@ impl Renderer {
         self.size
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_interaction_quality(&mut self, quality: native::InteractionQuality) {
+        self.interaction_level = match quality {
+            native::InteractionQuality::Settled => 0,
+            native::InteractionQuality::Refining => 1,
+            native::InteractionQuality::Interactive => 2,
+        };
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quality_profile(&self) -> QualityProfile {
+        self.power_quality
+            .as_ref()
+            .map_or(QualityProfile::Standard, |power| power.profile())
+    }
+
     fn quality_step(&self) -> adaptive_quality::QualityStep {
+        let minimum = self.interaction_level;
+        #[cfg(not(target_arch = "wasm32"))]
+        let minimum = minimum.max(self.quality_profile().floor());
+
         self.adaptive_quality
             .as_ref()
             .map_or(Default::default(), |quality| quality.step())
+            .max(adaptive_quality::QualityStep::interaction(minimum))
     }
 
     /// Limit optional geometry detail prefetch. Root bootstrap uses its original allowance.
@@ -698,7 +735,21 @@ impl Renderer {
             .as_mut()
             .and_then(|gpu| gpu.take(&self.device, &self.queue))
         {
-            if let Some(quality) = &mut self.adaptive_quality {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(power) = &mut self.power_quality {
+                power.observe(
+                    std::time::Instant::now(),
+                    timing.culling_ns + timing.drawing_ns + timing.hiz_build_ns,
+                );
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let timing_matches_profile = self.quality_profile() == self.timing_profile;
+            #[cfg(target_arch = "wasm32")]
+            let timing_matches_profile = true;
+            if !self.timing_interactive
+                && timing_matches_profile
+                && let Some(quality) = &mut self.adaptive_quality
+            {
                 quality.observe(timing);
             }
             if self.gpu_timing_requested {
@@ -741,9 +792,20 @@ impl Renderer {
         if self.adaptive_quality.is_some() {
             self.poll_gpu_timing();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let floor = adaptive_quality::QualityStep::interaction(self.quality_profile().floor());
+            if let Some(quality) = &mut self.adaptive_quality {
+                quality.set_floor(floor);
+            }
+        }
         let quality = self.quality_step();
+        #[cfg(target_arch = "wasm32")]
+        let resolution = quality;
+        #[cfg(not(target_arch = "wasm32"))]
+        let resolution = self.quality_profile().resolution_step(quality);
         let [draw_width, draw_height] = if self.dynamic_resolution {
-            quality.render_size(width, height)
+            resolution.render_size(width, height)
         } else {
             [width, height]
         };
@@ -771,7 +833,14 @@ impl Renderer {
             ..self.cpu_lod_policy
         };
         if let Some(layer) = &mut self.textured {
-            layer.prepare(&self.device, vp, width, height, quality);
+            layer.prepare(
+                &self.device,
+                vp,
+                width,
+                height,
+                quality,
+                usize::from(self.interaction_level),
+            );
         }
         let storage = if self.gather.is_some() || self.frustum.is_some() {
             wgpu::BufferUsages::STORAGE
@@ -1390,8 +1459,14 @@ impl Renderer {
             );
         }
         self.queue.submit([encoder.finish()]);
-        if let Some(timing) = &mut self.gpu_timing {
-            timing.submitted(&self.queue);
+        if let Some(timing) = &mut self.gpu_timing
+            && timing.submitted(&self.queue)
+        {
+            self.timing_interactive = self.interaction_level != 0;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.timing_profile = self.quality_profile();
+            }
         }
     }
 }

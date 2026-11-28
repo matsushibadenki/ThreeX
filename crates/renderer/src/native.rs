@@ -19,6 +19,14 @@ pub struct SurfaceHandle {
     pub id: u64,
     pub generation: u64,
 }
+/// Transient quality floor supplied by the on-demand view scheduler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InteractionQuality {
+    #[default]
+    Settled,
+    Refining,
+    Interactive,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SurfaceOp {
     Resize {
@@ -32,7 +40,17 @@ pub enum SurfaceOp {
     Draw {
         camera: [u32; 16],
     },
+    DrawWithQuality {
+        camera: [u32; 16],
+        quality: InteractionQuality,
+    },
 }
+impl SurfaceOp {
+    pub fn is_draw(&self) -> bool {
+        matches!(self, Self::Draw { .. } | Self::DrawWithQuality { .. })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceRequest {
     pub handle: SurfaceHandle,
@@ -125,6 +143,17 @@ pub trait SurfaceBackend: Send {
         base: crate::streaming::RequestBudget,
     ) -> crate::streaming::RequestBudget {
         base
+    }
+    fn supports_interaction_quality(&self) -> bool {
+        false
+    }
+    fn draw_with_quality(
+        &mut self,
+        scene: &Scene,
+        camera: &[f32; 16],
+        _quality: InteractionQuality,
+    ) -> Result<(), AcquireFailure> {
+        self.draw(scene, camera)
     }
     fn draw(&mut self, scene: &Scene, camera: &[f32; 16]) -> Result<(), AcquireFailure>;
 }
@@ -332,6 +361,14 @@ impl NativeSurfaces {
         result
     }
 
+    pub fn supports_interaction_quality(&self, handle: SurfaceHandle) -> bool {
+        self.0.lock().ok().is_some_and(|targets| {
+            targets.entries.get(&handle.id).is_some_and(|t| {
+                t.generation == handle.generation && t.backend.supports_interaction_quality()
+            })
+        })
+    }
+
     pub fn geometry_prefetch_budget(
         &self,
         handle: SurfaceHandle,
@@ -501,7 +538,11 @@ impl NativeSurfaces {
                     FrameStatus::Ready
                 })
             }
-            SurfaceOp::Draw { camera } => {
+            SurfaceOp::Draw { camera } | SurfaceOp::DrawWithQuality { camera, .. } => {
+                let quality = match request.op {
+                    SurfaceOp::DrawWithQuality { quality, .. } => quality,
+                    _ => InteractionQuality::Settled,
+                };
                 let camera = camera.map(f32::from_bits);
                 if !camera.iter().all(|v| v.is_finite()) {
                     return Err(SurfaceFailure::InvalidCamera);
@@ -510,7 +551,7 @@ impl NativeSurfaces {
                     return Ok(FrameStatus::Suspended);
                 }
                 for attempt in 0..2 {
-                    match target.backend.draw(scene, &camera) {
+                    match target.backend.draw_with_quality(scene, &camera, quality) {
                         Ok(()) => return Ok(FrameStatus::Presented),
                         Err(AcquireFailure::Lost | AcquireFailure::Outdated) => {
                             if attempt == 1 {
@@ -572,6 +613,14 @@ impl WgpuSurface {
     pub fn set_adaptive_quality(&mut self, target: Option<std::time::Duration>) -> bool {
         self.renderer
             .configure_adaptive_quality(target, QUALITY_STEP_INTERVAL)
+    }
+
+    /// Override the automatic native profile for trusted settings or repeatable measurements.
+    pub fn set_quality_profile_override(&mut self, profile: Option<crate::QualityProfile>) {
+        self.renderer
+            .power_quality
+            .get_or_insert_with(Default::default)
+            .set_override(profile);
     }
 
     /// Trusted Rust configuration and diagnostics for this surface's renderer.
@@ -653,6 +702,7 @@ impl WgpuSurface {
             );
         }));
         let mut renderer = Renderer::new(device, queue, format);
+        renderer.power_quality = Some(Default::default());
         renderer.configure_adaptive_quality(
             Some(std::time::Duration::from_nanos(16_666_667)),
             QUALITY_STEP_INTERVAL,
@@ -706,6 +756,20 @@ fn submitted_asset_work(
 }
 
 impl SurfaceBackend for WgpuSurface {
+    fn supports_interaction_quality(&self) -> bool {
+        true
+    }
+
+    fn draw_with_quality(
+        &mut self,
+        scene: &Scene,
+        camera: &[f32; 16],
+        quality: InteractionQuality,
+    ) -> Result<(), AcquireFailure> {
+        self.renderer.set_interaction_quality(quality);
+        self.draw_frame(scene, camera)
+    }
+
     fn geometry_prefetch_budget(
         &self,
         base: crate::streaming::RequestBudget,
@@ -821,6 +885,12 @@ impl SurfaceBackend for WgpuSurface {
         Ok(())
     }
     fn draw(&mut self, scene: &Scene, camera: &[f32; 16]) -> Result<(), AcquireFailure> {
+        self.draw_with_quality(scene, camera, InteractionQuality::Settled)
+    }
+}
+
+impl WgpuSurface {
+    fn draw_frame(&mut self, scene: &Scene, camera: &[f32; 16]) -> Result<(), AcquireFailure> {
         if self.lost.load(Ordering::Acquire) {
             return Err(AcquireFailure::DeviceLost);
         }
@@ -836,6 +906,9 @@ impl SurfaceBackend for WgpuSurface {
             wgpu::SurfaceError::OutOfMemory => AcquireFailure::OutOfMemory,
             wgpu::SurfaceError::Other => AcquireFailure::Other,
         })?;
+        if let Some(power) = &mut self.renderer.power_quality {
+            power.begin_frame(std::time::Instant::now());
+        }
         self.renderer.render(
             scene,
             &frame.texture.create_view(&Default::default()),

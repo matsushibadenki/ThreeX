@@ -149,3 +149,78 @@ Apple M4 / Metal、各ウインドウの出力880×620。各条件2試行の範�
 この固定負荷ではGPU時間の中央値が約19〜22%短縮された。設定した最低画質段階における2試行の比較であり、解像度調整による効果はシーンの負荷内訳に依存する。
 
 60.0秒の負荷変動試験では6,541フレーム、12区間、品質変更46回。最短変更間隔は467.2 ms、計測用のGPU時間目標は0.189 msだった。高負荷で段階を下げ、軽負荷で回復した。いくつかの区間では追加の段階変更が残った。ルートLODの描画提出と粗いmipのバインドを確認した。試験時間は `THREEX_STRESS_SECONDS` で延長できる。
+
+### 隣接段階の費用予測 / Adjacent-tier prediction / 相邻档位预测
+
+品質を上げた直後に過負荷で元の段階に戻った場合、前後のGPU時間の中央値で、その2段階間の相対的なコスト増を記録する。以後は現在のGPU時間から上位段階の時間を予測し、目標内に収まる場合にだけ復帰を許す。48有効サンプル以内の往復を学習し、費用比は1〜4倍に制限する。初回の復帰試行と、十分に負荷が下がった後の復帰は可能。LOD、mip、詳しいgeometryの先読み、ルートと粗いmipのfallbackは共通の段階制御を引き続き使用する。
+
+A failed recovery records the relative GPU cost increase for that adjacent pair. Later recovery needs both the existing headroom and a predicted upper-tier time within target. The window example compares the fixed thresholds and prediction on the same surface and reports direction reversals within each five-second load phase.
+
+升档后若短期内因过载降回原档，记录相邻档位的 GPU 成本增幅。其后只有在原有余量足够且预测时间符合目标时才升档。窗口试验在同一表面依次运行两种策略，并记录每五秒负载区间内的反向切换。
+
+比較の再現コマンド。交互負荷では5秒ごとに高負荷と軽負荷を切り替える。境界負荷では、上位段階に復帰すると広い範囲を描画し、下位段階では狭い範囲を描画する。LOD選択によって描画量が跳ね上がる条件を、カメラの投影範囲を使って再現する。いずれも同じウインドウ・サーフェスと目標時間で、従来方式と新方式を順に実行する。
+
+```sh
+cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_adaptive_quality -- --adjacent-only
+THREEX_STRESS_SECONDS=20 cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_adaptive_quality -- --boundary
+```
+
+Apple M4 / Metal、出力880×620、両方式の目標は0.188 ms。区間内の反転は、前回の品質変更と逆方向に変更した回数を指す。
+
+| 負荷 / Workload | 方式 / Policy | 時間 | フレーム | 品質変更 | 区間内の反転 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 5秒ごとの交互負荷 | 従来 | 60秒 | 3,599 | 36 | 0 |
+| 5秒ごとの交互負荷 | 隣接段階予測 | 60秒 | 3,600 | 36 | 0 |
+| 段階境界の負荷 | 従来 | 20秒 | 1,200 | 31 | 30 |
+| 段階境界の負荷 | 隣接段階予測 | 20秒 | 1,201 | 4 | 2 |
+
+交互負荷では、両方式とも負荷の変化に応じて段階を下げ、軽負荷時に復帰した。境界負荷で変更が減り、全試行で詳細取得失敗後のルートLOD提出と粗いmipのバインドを確認した。
+
+### 操作後の詳細化 / Post-interaction refinement / 操作后的细化
+
+ネイティブウインドウは、カメラ行列の変化またはリサイズを操作として扱う。操作中は内部解像度、LOD許容誤差、mip読み込み量を応答性優先の段階にし、テクスチャは粗いmipを要求する。入力停止から150 ms後に中間段階へ進み、その段階の最初の表示から150 ms後に操作による制限を解除する。途中の入力は詳細化時刻を更新する。平常時のGPU時間制御は引き続き上限を決め、操作で強制した段階の計測値は自動品質の学習に使わない。
+
+予算が許す場合は、中間mipを保ったまま細かいページを待つ。詳細が使えないgeometryは常駐している親LOD／proxyで描画する。残りの描画はページ読み込み完了など既存の通知がある場合にだけ行い、詳細化のための連続描画ループは作らない。
+
+Camera changes and resizes select a responsive quality tier. After 150 ms without input, the scheduler presents the intermediate tier and schedules one final step 150 ms after that presentation. Existing GPU-time limits still apply. Asset completion wakes the target when necessary, and the scheduler sleeps after refinement and pending notifications settle.
+
+相机变化或窗口缩放会启用优先响应的档位。停止输入 150 ms 后进入中间档，首次显示中间档再过 150 ms 后解除交互限制。继续遵守原有 GPU 时间限制。当细化和页面加载通知处理完毕后，调度器停止重绘。
+
+Apple M4 / Metal、独立した640×480のTauri `WebviewWindow`で、2つのマテリアルのmipバインドが `[2, 2] → [1, 1] → [0, 1]` と変わることを確認した。2つ目の詳細ページは破損させたため、mip 1で表示を維持。geometryは操作停止後に詳細LODを要求したが、詳細ページがないためルートLODの提出を継続した。最終表示から650 ms、描画開始・表示完了のカウンターに増加はなかった。
+
+```sh
+cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_interaction_quality
+```
+
+### 電源・持続負荷プロファイル / Power and sustained load / 电源与持续负载
+
+macOSでは描画時に最大2秒に1回、IOKitの電源種別とFoundationの低電力モード・熱状態を確認する。熱状態がserious以上、またはGPU作業が約30秒分持続した場合は持続負荷を優先し、次に低電力、バッテリー、標準の順で選ぶ。持続負荷の判定は8 ms以上のGPU計測を使い、短い計測間隔のみ積算する。10秒の描画アイドル後、次回描画でGPU負荷のラッチを解除する。熱状態が引き続き高ければ持続負荷プロファイルを維持する。設定変更によるアイドル描画は発生しない。
+
+| プロファイル / Profile | 平常時の内部解像度 | LOD許容画面誤差 | mip・geometry詳細読み込み上限 |
+| --- | ---: | ---: | ---: |
+| 標準 | 100% | 1倍 | 100% |
+| バッテリー | 100% | 1.5倍 | 50% |
+| 低電力 | 50% | 2.25倍 | 25% |
+| 持続負荷 | 50% | 3.375倍 | 12.5% |
+
+バッテリーでは87.5%への小幅な縮小に補間パスを追加すると計測条件でGPU時間が増えたため、通常のバッテリー段階では元の解像度を選ぶ。操作中と過負荷時は引き続き品質を下げられる。標準以外も、各プロファイルの下限より品質を上げない範囲でGPU時間制御を適用する。
+
+On macOS, native draws sample the system power source, Low Power Mode, and thermal state. A sustained-GPU-work detector also applies during active rendering, with its latch clearing after idle. Power profiles set a minimum quality step while preserving adaptive and interaction limits. The battery floor keeps native resolution and reduces detail traffic. Low Power and Sustained Load use half-resolution rendering with different detail budgets.
+
+macOS 在绘制时查询电源来源、低电量模式和温度状态，并检测持续 GPU 负载。配置档位限制最高质量，同时保持交互和自适应控制。电池档保留原分辨率并减少细节请求，低电量和持续负载档使用半分辨率与不同的细节预算。
+
+```sh
+cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_adaptive_quality -- --profiles
+cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_interaction_quality -- --battery
+```
+
+Apple M4 / Metal、880×620出力、同じ独立Tauri `WebviewWindow`と同一シーンで各設定2試行。計測機はAC接続の標準プロファイルを自動検出した。他の状態はRustの診断上書きで選び、計測中のGPU自動調整は止めてプロファイル固有の設定を比較した。GPU時間は補間パス込みで、電力や充電持続時間は測っていない。
+
+| プロファイル | 内部解像度 | GPU時間の中央値 | p95 |
+| --- | ---: | ---: | ---: |
+| 標準 | 880×620 | 0.252 ms | 0.257 ms |
+| バッテリー | 880×620 | 0.252 ms | 0.257–0.259 ms |
+| 低電力 | 440×310 | 0.203–0.204 ms | 0.212 ms |
+| 持続負荷 | 440×310 | 0.203–0.204 ms | 0.209–0.210 ms |
+
+全設定でルートLODと粗いmipを維持。バッテリー設定の別ウインドウ試験では操作停止後に `[2, 2] → [1, 1] → [0, 1]` と詳細化し、破損時のmip 1を維持した。最終表示から650 ms間、再描画の試行・表示完了カウンターに増加はなかった。持続負荷のラッチとアイドル解除は時刻を制御した単体テストで検証した。

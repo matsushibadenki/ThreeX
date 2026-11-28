@@ -136,12 +136,14 @@ impl IpcHost {
         {
             return Err(ErrorDto::host("forbidden", Locale::En));
         }
+        let progressive = backend.supports_interaction_quality();
         let handle = self
             .surfaces
             .attach(id, backend, width, height)
             .map_err(|e| failure(e, Locale::En))?;
         ingress.grants.get_mut(label).unwrap().surface = Some(handle);
-        self.scheduler.replacement(label, handle, (width, height));
+        self.scheduler
+            .replacement(label, handle, (width, height), progressive);
         Ok(handle)
     }
     /// Creates the surface on the Tauri event loop. The owned Arc keeps the window alive for wgpu.

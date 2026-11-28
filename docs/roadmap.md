@@ -255,9 +255,10 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 - 🟢 [Done] GPU timestampに応じたLOD誤差しきい値とmip読み込み量の4段階制御。Metalで交互負荷・持続負荷・回復・fallbackを検証（[仕様と再現手順](texture-mip-streaming.md)）。
 - 🟢 [Done] 同じGPU時間の品質段階で内部描画解像度とgeometry詳細先読み量を制御。Metalで解像度の低下・回復、LOD／mip fallbackを検証（[仕様と再現手順](texture-mip-streaming.md)）。
 - 🟢 [Done] 独立したTauri WebviewWindowで動的解像度の有効・無効と60秒の負荷変動をMetalで計測。線形サンプラーと400 msの最短切り替え間隔を導入し、ルートLOD・粗いmipのfallbackを検証（[測定結果と再現手順](texture-mip-streaming.md)）。
-- 🟠 [Next] 隣接段階のGPU時間差を使い、負荷区間内に残る品質の往復を抑える。
-- 操作中は応答性、停止後は詳細化を優先し、idle時は既存on-demand schedulerで描画を停止する。
-- 電池動作／低電力設定／長時間負荷で使う品質profileを用意し、機種名だけで固定品質を決めない。
+- 🟢 [Done] 隣接段階のGPU時間差から復帰コストを予測。独立WebviewWindowのMetal境界負荷で品質変更31→4回、区間内の方向反転30→2回。ルートLODと粗いmipのfallbackを確認（[測定結果と再現手順](texture-mip-streaming.md)）。
+- 🟢 [Done] カメラ操作とリサイズ中は応答性を優先し、停止後は2段階でLOD・mipを詳細化。独立WebviewWindowのMetal描画でfallbackとアイドル時の描画停止を確認（[仕様と再現手順](texture-mip-streaming.md)）。
+- 🟢 [Done] macOSの電源・低電力・熱状態と持続GPU負荷で品質プロファイルを選択。独立WebviewWindowのMetalで4設定のGPU時間、LOD／mip fallback、アイドル停止を検証（[測定結果](texture-mip-streaming.md)）。
+- ⭕️ [Pending] 実際のバッテリー切り替え・低電力モード・熱状態の遷移と消費電力をMacBook Airで測定する。
 - Metal固有のheap等はwgpu経路の計測後に検討し、必須機能にせずportableなbuffer poolを維持する。
 
 完了条件：圧縮前後の誤差・容量・展開時間比較、品質制御の有界性、idle停止と差分更新の回帰テスト。
@@ -265,9 +266,10 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 
 ### G07：選択・編集・解析・保存のout-of-core化
 
-🔴 [Later] 描画以外の処理が全geometry展開を要求しないようにする。
+🟠 [Next] 描画以外の処理が全geometry展開を要求しないようにする。
 
-- pickingは空間階層で候補を絞り、正確な判定が必要な候補pageだけ読む。待機中は近似結果と処理状態を区別する。
+- 🟢 [Done] 1アセットinstanceの階層境界で候補を絞り、交差する葉ページだけを検証・読み込むピッキングAPI。予算不足・破損による未確定結果を区別（[仕様と再現手順](out-of-core-picking.md)）。
+- 🟠 [Next] シーンのinstance空間階層と非同期ピッキングを接続し、操作・編集によって古くなった結果を拒否する。
 - 編集は変更pageと影響する祖先LODだけを再生成し、未編集pageを共有する。
 - asset内容はimmutable revisionとして公開し、編集中の未完成pageを描画側へ公開しない。
 - Document transactionは新asset revision参照と編集結果を原子的に公開し、request再送で再適用しない。

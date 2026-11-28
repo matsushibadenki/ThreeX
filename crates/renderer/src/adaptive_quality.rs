@@ -3,11 +3,15 @@ use std::time::{Duration, Instant};
 
 use crate::GpuFrameTiming;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct QualityStep(u8);
 
 impl QualityStep {
     const MAX: u8 = 3;
+
+    pub fn interaction(level: u8) -> Self {
+        Self(level)
+    }
 
     pub fn lod_multiplier(self) -> f32 {
         [1., 1.5, 2.25, 3.375][usize::from(self.0)]
@@ -44,6 +48,7 @@ pub(crate) struct AdaptiveQuality {
     min_interval: Duration,
     changed_at: Option<Instant>,
     step: QualityStep,
+    floor: QualityStep,
     over: u8,
     under: u8,
     cooldown: u8,
@@ -62,6 +67,7 @@ impl AdaptiveQuality {
             min_interval,
             changed_at: None,
             step: QualityStep::default(),
+            floor: QualityStep::default(),
             over: 0,
             under: 0,
             cooldown: 0,
@@ -76,6 +82,26 @@ impl AdaptiveQuality {
 
     pub fn step(&self) -> QualityStep {
         self.step
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_floor(&mut self, floor: QualityStep) {
+        if self.floor == floor {
+            return;
+        }
+        self.step = if self.step == self.floor {
+            floor
+        } else {
+            self.step.max(floor)
+        };
+        self.floor = floor;
+        self.over = 0;
+        self.under = 0;
+        self.cooldown = 0;
+        self.cursor = 0;
+        self.filled = false;
+        self.changed_at = None;
+        self.set_prediction(self.prediction);
     }
 
     pub fn set_prediction(&mut self, enabled: bool) {
@@ -115,7 +141,7 @@ impl AdaptiveQuality {
         sorted.sort_unstable_by(f64::total_cmp);
         let ns = sorted[sorted.len() / 2];
         let step = self.step.0;
-        let can_recover = step > 0
+        let can_recover = self.step > self.floor
             && (!self.prediction
                 || ns * self.adjacent_ratios[usize::from(step - 1)] <= self.target_ns);
         if ns > self.target_ns * 1.10 {
@@ -186,6 +212,10 @@ mod tests {
         policy.observe(sample(f64::NAN));
         policy.observe(sample(700.));
         assert_eq!(policy.step(), QualityStep(0));
+        // A successful recovery has settled before a separate load increase.
+        for _ in 0..48 {
+            policy.observe(sample(700.));
+        }
         for _ in 0..100 {
             policy.observe(sample(1200.));
         }
@@ -195,5 +225,67 @@ mod tests {
             policy.observe(sample(700.));
         }
         assert_eq!(policy.step(), QualityStep(0));
+    }
+
+    #[test]
+    fn failed_upgrade_predicts_adjacent_cost_until_workload_drops() {
+        for prediction in [false, true] {
+            let mut quality = AdaptiveQuality::new(Duration::from_nanos(1000), Duration::ZERO);
+            quality.set_prediction(prediction);
+            let mut changes = 0;
+            for _ in 0..120 {
+                let before = quality.step();
+                let drawing_ns = if before == QualityStep(0) {
+                    1200.
+                } else {
+                    750.
+                };
+                quality.observe(GpuFrameTiming {
+                    drawing_ns,
+                    culling_ns: 0.,
+                    hiz_build_ns: 0.,
+                });
+                changes += usize::from(quality.step() != before);
+            }
+            if prediction {
+                assert_eq!(changes, 3);
+                assert_eq!(quality.step(), QualityStep(1));
+                for _ in 0..12 {
+                    quality.observe(GpuFrameTiming {
+                        drawing_ns: 500.,
+                        culling_ns: 0.,
+                        hiz_build_ns: 0.,
+                    });
+                }
+                assert_eq!(quality.step(), QualityStep(0));
+            } else {
+                assert!(changes > 3);
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_steps_respect_the_power_floor() {
+        let mut quality = AdaptiveQuality::new(Duration::from_nanos(1000), Duration::ZERO);
+        quality.set_floor(QualityStep(2));
+        let sample = |drawing_ns| GpuFrameTiming {
+            drawing_ns,
+            culling_ns: 0.,
+            hiz_build_ns: 0.,
+        };
+        for _ in 0..32 {
+            quality.observe(sample(500.));
+        }
+        assert_eq!(quality.step(), QualityStep(2));
+        for _ in 0..32 {
+            quality.observe(sample(1200.));
+        }
+        assert_eq!(quality.step(), QualityStep(3));
+        for _ in 0..32 {
+            quality.observe(sample(500.));
+        }
+        assert_eq!(quality.step(), QualityStep(2));
+        quality.set_floor(QualityStep(0));
+        assert_eq!(quality.step(), QualityStep(0));
     }
 }
