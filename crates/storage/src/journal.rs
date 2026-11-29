@@ -121,6 +121,53 @@ impl AutosaveDocument {
             append_ready: true,
         })
     }
+    /// Collect while this owner holds the Document writer lock. Callers provide active jobs
+    /// and render targets that are not part of the durable Document state.
+    pub fn collect_asset_revisions(
+        &mut self,
+        additional: impl IntoIterator<Item = threex_core::AssetRef>,
+    ) -> Result<crate::asset_gc::AssetGcReport, StorageError> {
+        if !self.append_ready {
+            return Err(StorageError::JournalCorrupt);
+        }
+        let mut retained = self.document.retained_asset_revisions();
+        retained.extend(additional);
+        for generation in self.store.generations()? {
+            retained.extend(self.store.read(generation)?.retained_asset_revisions());
+        }
+        let mut file = File::open(self.store.root.join("autosave.txj"))?;
+        let mut prefix = [0; 16];
+        file.read_exact(&mut prefix)?;
+        if &prefix[..8] != MAGIC {
+            return Err(StorageError::UnsupportedJournalVersion);
+        }
+        let size = u64::from_le_bytes(prefix[8..].try_into().unwrap());
+        if size > MAX_BYTES {
+            return Err(StorageError::JournalCorrupt);
+        }
+        let mut bytes = vec![0; size as usize];
+        file.read_exact(&mut bytes)?;
+        let mut checksum = [0; 4];
+        file.read_exact(&mut checksum)?;
+        if u32::from_le_bytes(checksum) != crc(&bytes) {
+            return Err(StorageError::JournalCorrupt);
+        }
+        retained.extend(Document::from_checkpoint(&bytes)?.retained_asset_revisions());
+        crate::asset_revision::AssetRevisionStore::for_document(&self.store.root)
+            .collect(&retained)
+            .map_err(|error| match error {
+                crate::asset_pages::PageReadError::Io(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    StorageError::Busy
+                }
+                crate::asset_pages::PageReadError::Io(error) => StorageError::Io(error),
+                crate::asset_pages::PageReadError::Format(_) => {
+                    StorageError::AssetRevisionUnavailable
+                }
+            })
+    }
+
     pub fn document(&self) -> &Document {
         &self.document
     }
@@ -257,10 +304,50 @@ impl AutosaveDocument {
             .apply_prepared(prepared)
             .map_err(StorageError::Edit)
     }
+    /// The default native asset-revision store belongs to this Document directory.
+    pub fn request_asset_revision(
+        &mut self,
+        request: &crate::AssetRevisionRequest,
+    ) -> Result<ProtocolReceipt, StorageError> {
+        let store = crate::asset_revision::AssetRevisionStore::for_document(&self.store.root);
+        self.request_checked(
+            &request.protocol(),
+            |_| Ok(()),
+            |document| {
+                let current = document
+                    .scene()
+                    .object(request.entity)
+                    .and_then(|object| object.asset);
+                if !current.is_some_and(|old| {
+                    old.id() == request.revision.id()
+                        && old.revision() < request.revision.revision()
+                }) {
+                    return Err(StorageError::Edit(
+                        threex_core::DocumentError::InvalidCommand(
+                            "asset revision must advance the entity's current asset".into(),
+                        ),
+                    ));
+                }
+                store
+                    .verify_published(request.revision)
+                    .map_err(|_| StorageError::AssetRevisionUnavailable)
+            },
+        )
+    }
+
     pub(super) fn request_with(
         &mut self,
         request: &ProtocolRequest,
+        hook: impl FnMut(u8) -> std::io::Result<()>,
+    ) -> Result<ProtocolReceipt, StorageError> {
+        self.request_checked(request, hook, |_| Ok(()))
+    }
+
+    fn request_checked(
+        &mut self,
+        request: &ProtocolRequest,
         mut hook: impl FnMut(u8) -> std::io::Result<()>,
+        verify: impl FnOnce(&Document) -> Result<(), StorageError>,
     ) -> Result<ProtocolReceipt, StorageError> {
         if !self.append_ready {
             return Err(StorageError::JournalCorrupt);
@@ -307,6 +394,7 @@ impl AutosaveDocument {
             }
             Ok(threex_core::RequestPreparation::Pending(prepared)) => prepared,
         };
+        verify(&self.document)?;
         let revision = prepared.revision();
         let mut payload = vec![4];
         payload.extend(expected.to_le_bytes());

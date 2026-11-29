@@ -1,5 +1,17 @@
 //! Async Tauri adapter. Only the application host owns the document worker.
+mod batch_jobs;
+#[cfg(all(
+    feature = "asset-job-dialog",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+mod batch_registration;
+#[cfg(all(
+    feature = "asset-job-dialog",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub use batch_registration::AssetBatchSelection;
 mod dto;
+pub use batch_jobs::{AssetBatchSpec, AssetBatchStatus};
 pub mod redraw;
 pub mod surface;
 pub use dto::{EditAction, ErrorDto, IpcReply, IpcRequest, Locale, RetryAdvice, StateDto};
@@ -79,6 +91,17 @@ pub struct IpcHost {
     dev: Option<tauri::Url>,
     surfaces: threex_renderer::native::NativeSurfaces,
     scheduler: redraw::Scheduler,
+    batches: Arc<batch_jobs::Jobs>,
+    #[cfg(all(
+        feature = "asset-job-dialog",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    batch_selections: Arc<Mutex<BTreeMap<String, Arc<AssetBatchSelection>>>>,
+    #[cfg(all(
+        feature = "asset-job-dialog",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    batch_routes: Mutex<BTreeMap<String, batch_registration::ViewportRoute>>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -227,6 +250,7 @@ impl IpcHost {
         .map_err(HostOpenError::Worker)?;
         let document = owner.initial_state.document_id;
         let grants = load_bindings(&root, document, &config.windows)?;
+        let batches = Arc::new(batch_jobs::Jobs::open(&root, document.to_string())?);
         let client = owner.client();
         let ingress = Arc::new(Mutex::new(Ingress {
             next: 1,
@@ -249,6 +273,17 @@ impl IpcHost {
             dev,
             surfaces,
             scheduler,
+            batches,
+            #[cfg(all(
+                feature = "asset-job-dialog",
+                not(any(target_os = "android", target_os = "ios"))
+            ))]
+            batch_selections: Arc::default(),
+            #[cfg(all(
+                feature = "asset-job-dialog",
+                not(any(target_os = "android", target_os = "ios"))
+            ))]
+            batch_routes: Mutex::default(),
         })
     }
     fn trusted_url(&self, url: &tauri::Url) -> bool {
@@ -266,13 +301,32 @@ impl IpcHost {
             })
     }
     /// Trusted Rust host may revoke a window. Previously accepted edits still finish.
-    pub fn revoke_window(&self, label: &str) {
-        if let Ok(mut ingress) = self.ingress.lock()
-            && let Some(handle) = ingress.grants.remove(label).and_then(|g| g.surface)
+    pub fn revoke_window(&self, label: &str) -> Result<(), ErrorDto> {
+        let mut ingress = self
+            .ingress
+            .lock()
+            .map_err(|_| ErrorDto::host("stopped", Locale::En))?;
+        #[cfg(all(
+            feature = "asset-job-dialog",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        self.batch_selections
+            .lock()
+            .map_err(|_| ErrorDto::host("stopped", Locale::En))?
+            .remove(label);
+        #[cfg(all(
+            feature = "asset-job-dialog",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        self.invalidate_batch_pick(label, None)?;
+        let result = self.batches.revoke(label);
+        if let Some(grant) = ingress.grants.remove(label)
+            && let Some(handle) = grant.surface
         {
             self.scheduler.handle().remove(label, handle);
             let _ = self.surfaces.detach(handle);
         }
+        result
     }
     /// Stop ingress, drain accepted requests and join the worker off the async executor.
     pub async fn shutdown(&self) -> Result<(), ErrorDto> {
@@ -281,7 +335,9 @@ impl IpcHost {
             .map_err(|_| ErrorDto::host("stopped", Locale::En))?
             .stopped = true;
         let scheduler = self.scheduler.stop();
+        let batches = self.batches.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            batches.stop();
             if let Some(join) = scheduler {
                 let _ = join.join();
             }
@@ -326,13 +382,89 @@ impl IpcHost {
                 return Err(ErrorDto::host("forbidden", locale));
             }
         }
-        let permit = self
-            .pending
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ErrorDto::host("queue_full", locale))?;
         let request: IpcRequest = serde_json::from_value(payload)
             .map_err(|_| ErrorDto::host("invalid_request", locale))?;
+        let permit = if matches!(&request, IpcRequest::ClearPick { .. }) {
+            None
+        } else {
+            match self.pending.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    #[cfg(all(
+                        feature = "asset-job-dialog",
+                        not(any(target_os = "android", target_os = "ios"))
+                    ))]
+                    if matches!(&request, IpcRequest::Pick {document_id, ..} if document_id.parse::<DocumentId>().ok() == Some(self.document))
+                        && let Ok(ingress) = self.ingress.lock()
+                        && !ingress.stopped
+                        && ingress.grants.contains_key(label)
+                    {
+                        self.invalidate_batch_pick(label, None)?;
+                    }
+                    return Err(ErrorDto::host("queue_full", locale));
+                }
+            }
+        };
+        if let IpcRequest::AssetBatch { document_id, .. }
+        | IpcRequest::ListAssetBatches { document_id, .. }
+        | IpcRequest::ClearPick { document_id, .. } = &request
+        {
+            let ingress = self
+                .ingress
+                .lock()
+                .map_err(|_| ErrorDto::host("stopped", locale))?;
+            if ingress.stopped {
+                return Err(ErrorDto::host("stopped", locale));
+            }
+            if !ingress.grants.contains_key(label) {
+                return Err(ErrorDto::host("forbidden", locale));
+            }
+            if document_id.parse::<DocumentId>().ok() != Some(self.document) {
+                return Err(ErrorDto::host("document_mismatch", locale));
+            }
+            if matches!(request, IpcRequest::ClearPick { .. }) {
+                #[cfg(all(
+                    feature = "asset-job-dialog",
+                    not(any(target_os = "android", target_os = "ios"))
+                ))]
+                self.invalidate_batch_pick(label, None)?;
+                return Ok(IpcReply::PickCleared);
+            }
+            let IpcRequest::AssetBatch { job, action, .. } = &request else {
+                #[cfg(not(all(
+                    feature = "asset-job-dialog",
+                    not(any(target_os = "android", target_os = "ios"))
+                )))]
+                let selection = None;
+                #[cfg(all(
+                    feature = "asset-job-dialog",
+                    not(any(target_os = "android", target_os = "ios"))
+                ))]
+                let selection = self
+                    .batch_selections
+                    .lock()
+                    .map_err(|_| ErrorDto::host("stopped", locale))?
+                    .get(label)
+                    .map(|selected| {
+                        format!(
+                            "{} · r{}",
+                            selected.reference.id(),
+                            selected.reference.revision()
+                        )
+                    });
+                return self
+                    .batches
+                    .list(label, locale)
+                    .map(|jobs| IpcReply::AssetBatches { jobs, selection });
+            };
+            let id = job
+                .parse::<u64>()
+                .map_err(|_| ErrorDto::host("invalid_request", locale))?;
+            return self
+                .batches
+                .command(label, id, *action, locale)
+                .map(|job| IpcReply::AssetBatch { job });
+        }
         let (receiver, hello, session, scheduled) = {
             let mut ingress = self
                 .ingress
@@ -363,6 +495,11 @@ impl IpcHost {
             let hello = matches!(request, IpcRequest::Hello { .. });
             let mut scheduled = false;
             let action = match request {
+                IpcRequest::AssetBatch { .. }
+                | IpcRequest::ListAssetBatches { .. }
+                | IpcRequest::ClearPick { .. } => {
+                    unreachable!()
+                }
                 IpcRequest::Draw {
                     document_id,
                     camera,
@@ -380,7 +517,10 @@ impl IpcHost {
                         .camera(label, handle, camera)
                         .map_err(|e| ErrorDto::host(&e.code, locale))?;
                     if scheduled {
-                        WorkerAction::Inspect
+                        WorkerAction::ViewCamera {
+                            target: handle,
+                            camera: camera.map(f32::to_bits),
+                        }
                     } else {
                         WorkerAction::Render(threex_renderer::native::SurfaceRequest {
                             handle,
@@ -389,6 +529,47 @@ impl IpcHost {
                             },
                         })
                     }
+                }
+                IpcRequest::Pick {
+                    document_id,
+                    origin,
+                    direction,
+                    ..
+                } => {
+                    verify(&document_id)?;
+                    if !origin.iter().chain(&direction).all(|v| v.is_finite())
+                        || direction == [0.; 3]
+                    {
+                        return Err(ErrorDto::host("invalid_request", locale));
+                    }
+                    let target = grant
+                        .surface
+                        .ok_or_else(|| ErrorDto::host("surface_stale", locale))?;
+                    #[cfg(all(
+                        feature = "asset-job-dialog",
+                        not(any(target_os = "android", target_os = "ios"))
+                    ))]
+                    self.invalidate_batch_pick(label, Some(ingress.next))?;
+                    let [x, y, z] = origin;
+                    let [dx, dy, dz] = direction;
+                    WorkerAction::BeginPick {
+                        target,
+                        ray: [x, y, z, dx, dy, dz].map(f32::to_bits),
+                    }
+                }
+                IpcRequest::PollPick {
+                    document_id, token, ..
+                } => {
+                    verify(&document_id)?;
+                    let token = token
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|token| *token > 0)
+                        .ok_or_else(|| ErrorDto::host("invalid_request", locale))?;
+                    let target = grant
+                        .surface
+                        .ok_or_else(|| ErrorDto::host("surface_stale", locale))?;
+                    WorkerAction::PollPick { target, token }
                 }
                 IpcRequest::Hello { .. } => WorkerAction::Inspect,
                 IpcRequest::Inspect { document_id, .. } => {
@@ -467,6 +648,47 @@ impl IpcHost {
             .result
             .map_err(|failure| ErrorDto::worker(failure, locale))?;
         Ok(match outcome {
+            WorkerOutcome::Picking {
+                token,
+                status,
+                asset,
+                state,
+            } => {
+                #[cfg(all(
+                    feature = "asset-job-dialog",
+                    not(any(target_os = "android", target_os = "ios"))
+                ))]
+                self.publish_batch_pick(label, token, asset)?;
+                #[cfg(not(all(
+                    feature = "asset-job-dialog",
+                    not(any(target_os = "android", target_os = "ios"))
+                )))]
+                let _ = asset;
+                use threex_storage::scene_picking::{PickPoll, ScenePickResult};
+                let (status, hit, unresolved_distance) = match status {
+                    PickPoll::Pending => ("pending", None, None),
+                    PickPoll::Stale => ("stale", None, None),
+                    PickPoll::Stopped => return Err(ErrorDto::host("stopped", locale)),
+                    PickPoll::Ready(ScenePickResult::Exact(hit)) => ("exact", hit, None),
+                    PickPoll::Ready(ScenePickResult::Incomplete {
+                        verified_hit,
+                        unresolved_distance,
+                        ..
+                    }) => ("incomplete", verified_hit, Some(unresolved_distance)),
+                };
+                IpcReply::Picking {
+                    token: token.to_string(),
+                    status,
+                    hit: hit.map(|(entity, hit)| dto::PickHitDto {
+                        entity,
+                        page: hit.page,
+                        triangle: hit.triangle,
+                        distance: hit.distance,
+                    }),
+                    unresolved_distance,
+                    state: state.into(),
+                }
+            }
             WorkerOutcome::Rendered { result, state } => {
                 surface::frame_reply(result, state, locale)?
             }
@@ -549,12 +771,28 @@ pub fn invoke_handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
 {
     let generated: fn(tauri::ipc::Invoke<R>) -> bool =
         tauri::generate_handler![commands::document_ipc];
+    #[cfg(all(
+        feature = "asset-job-dialog",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    let batch_registration: fn(tauri::ipc::Invoke<R>) -> bool =
+        tauri::generate_handler![batch_registration::register_selected_asset_batch];
     move |invoke: tauri::ipc::Invoke<R>| {
-        if invoke.message.command() == "document_ipc" && has_remote_scope(invoke.acl.as_deref()) {
+        let name = invoke.message.command();
+        if matches!(name, "document_ipc" | "register_selected_asset_batch")
+            && has_remote_scope(invoke.acl.as_deref())
+        {
             invoke
                 .resolver
                 .reject(ErrorDto::host("forbidden", Locale::En));
             return true;
+        }
+        #[cfg(all(
+            feature = "asset-job-dialog",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        if name == "register_selected_asset_batch" {
+            return batch_registration(invoke);
         }
         generated(invoke)
     }
@@ -570,6 +808,11 @@ pub fn create_webview_window<R: Runtime>(
 
 /// Registers this library's single command and managed application host.
 pub fn attach<R: Runtime>(builder: tauri::Builder<R>, host: IpcHost) -> tauri::Builder<R> {
+    #[cfg(all(
+        feature = "asset-job-dialog",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    let builder = builder.plugin(tauri_plugin_dialog::init());
     builder.manage(host).invoke_handler(invoke_handler())
 }
 
@@ -787,7 +1030,7 @@ mod tests {
             "document_mismatch"
         );
         assert!(ipc_origin(&main, edit(&h, "1", "0", 1), "https://evil.example").is_err());
-        a.state::<IpcHost>().revoke_window("main");
+        a.state::<IpcHost>().revoke_window("main").unwrap();
         assert_eq!(
             ipc(&main, edit(&h, "1", "0", 1)).unwrap_err()["code"],
             "forbidden"
@@ -862,7 +1105,7 @@ mod tests {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         let _ = future.as_mut().poll(&mut context);
         drop(future);
-        host.revoke_window("main");
+        host.revoke_window("main").unwrap();
         tauri::async_runtime::block_on(host.shutdown()).unwrap();
         assert_eq!(
             DocumentStore::new(&t.0)
@@ -1344,6 +1587,330 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn native_asset_batch_pauses_and_reuses_committed_output() {
+        use threex_core::{
+            AssetId,
+            cluster_builder::SimplifiedClusters,
+            lod_hierarchy::{LodHierarchy, LodNode},
+            simplify::{SimplifiedMesh, SimplifyStop},
+        };
+        use threex_storage::{
+            asset_batch::BatchMode, asset_pages::AssetReader,
+            hierarchy_asset::write_hierarchy_asset,
+        };
+        let temp = Temp::new();
+        let first_app = app(&temp);
+        let main = view(&first_app, "main");
+        let other = view(&first_app, "panel");
+        let h = hello(&main);
+        let document = &h["state"]["document_id"];
+        let host = first_app.state::<IpcHost>();
+        let source = temp.0.join("source");
+        let output = temp.0.join("obj");
+        let left = [0., 0., 0., 1., 1., 0.];
+        let right = [3., 0., 0., 4., 1., 0.];
+        let tree = SimplifiedClusters {
+            vertices: vec![
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [0., 1., 0.],
+                [3., 0., 0.],
+                [4., 0., 0.],
+                [3., 1., 0.],
+            ],
+            hierarchy: LodHierarchy::new(
+                vec![
+                    LodNode {
+                        bounds: [0., 0., 0., 4., 1., 0.],
+                        error: 0.,
+                        page: 0,
+                        children: vec![1, 2],
+                    },
+                    LodNode {
+                        bounds: left,
+                        error: 0.,
+                        page: 1,
+                        children: vec![],
+                    },
+                    LodNode {
+                        bounds: right,
+                        error: 0.,
+                        page: 2,
+                        children: vec![],
+                    },
+                ],
+                3,
+            )
+            .unwrap(),
+            meshes: [vec![[0, 1, 2], [3, 4, 5]], vec![[0, 1, 2]], vec![[3, 4, 5]]]
+                .map(|triangles| SimplifiedMesh {
+                    triangles,
+                    error: 0.,
+                    vertex_remap: Default::default(),
+                    attempts: 0,
+                    stop: SimplifyStop::Target,
+                })
+                .into(),
+        };
+        let reference = write_hierarchy_asset(
+            &source,
+            AssetId::from_bytes([72; 16]).unwrap(),
+            1,
+            &tree,
+            1 << 20,
+        )
+        .unwrap();
+        let register = |output, memory_limit| {
+            host.register_asset_batch(
+                "main",
+                AssetBatchSpec {
+                    source: source.clone(),
+                    reference,
+                    output,
+                    mode: BatchMode::ExportObj,
+                    memory_limit,
+                },
+            )
+            .unwrap()
+        };
+        let call = |window: &tauri::WebviewWindow<MockRuntime>, job: &str, action| {
+            ipc(
+                window,
+                json!({"type":"asset_batch","document_id":document,"job":job,"action":action}),
+            )
+        };
+        let until = |job: &str, status| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let response = call(&main, job, "inspect").unwrap();
+                if response["job"]["status"] == status {
+                    break response;
+                }
+                assert!(std::time::Instant::now() < deadline, "{response}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let job = register(output.clone(), 1 << 20);
+        assert_eq!(
+            call(&other, &job, "inspect").unwrap_err()["code"],
+            "forbidden"
+        );
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        *host.batches.after_page.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            proceed
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+        }));
+        assert_eq!(
+            call(&main, &job, "resume").unwrap()["job"]["status"],
+            "running"
+        );
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        let snapshot = call(&main, &job, "pause").unwrap();
+        assert_eq!(snapshot["job"]["status"], "pausing");
+        assert_eq!(snapshot["job"]["completed_pages"], 1);
+        release.send(()).unwrap();
+        assert_eq!(until(&job, "paused")["job"]["completed_pages"], 1);
+
+        let first = fs::read(output.join("page-00000001.obj")).unwrap();
+        let offset = AssetReader::open(&source, reference)
+            .unwrap()
+            .manifest()
+            .page(1)
+            .unwrap()
+            .offset;
+        use std::io::{Seek, SeekFrom};
+        let mut file = OpenOptions::new().write(true).open(&source).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        assert!(
+            AssetReader::open(&source, reference)
+                .unwrap()
+                .read_page(1)
+                .is_err()
+        );
+        call(&main, &job, "resume").unwrap();
+        let final_output = until(&job, "complete");
+        assert_eq!(final_output["job"]["completed_pages"], 2);
+        assert_eq!(fs::read(output.join("page-00000001.obj")).unwrap(), first);
+        assert!(output.join("page-00000002.obj").exists());
+
+        let limited = register(temp.0.join("too-small"), 64);
+        call(&main, &limited, "resume").unwrap();
+        let failure = until(&limited, "failed");
+        assert_eq!(failure["job"]["error"], "memory_budget");
+        assert_eq!(failure["job"]["completed_pages"], 0);
+        assert!(!temp.0.join("too-small").exists());
+        shutdown(&first_app);
+
+        let reopened = app(&temp);
+        let main = view(&reopened, "main");
+        let other = view(&reopened, "panel");
+        let host = reopened.state::<IpcHost>();
+        assert_eq!(
+            host.asset_batch_ids("main").unwrap(),
+            [job.as_str(), limited.as_str()]
+        );
+        assert!(host.asset_batch_ids("panel").unwrap().is_empty());
+        let list = |window, document_id| {
+            ipc(
+                window,
+                json!({"type":"list_asset_batches","document_id":document_id}),
+            )
+        };
+        let jobs = list(&main, document.clone()).unwrap();
+        assert_eq!(jobs["jobs"][0]["job"], job);
+        assert_eq!(jobs["jobs"][0]["mode"], "export_obj");
+        assert!(jobs["jobs"][0].get("source").is_none());
+        assert!(jobs["jobs"][0].get("output").is_none());
+        assert_eq!(list(&other, document.clone()).unwrap()["jobs"], json!([]));
+        assert_eq!(
+            list(&main, json!("wrong")).unwrap_err()["code"],
+            "document_mismatch"
+        );
+
+        assert_eq!(
+            call(&other, &job, "inspect").unwrap_err()["code"],
+            "forbidden"
+        );
+        let restored = call(&main, &job, "inspect").unwrap();
+        assert_eq!(restored["job"]["status"], "complete");
+        assert_eq!(restored["job"]["completed_pages"], 2);
+        call(&main, &job, "release").unwrap();
+        shutdown(&reopened);
+
+        let reopened = app(&temp);
+        let host = reopened.state::<IpcHost>();
+        assert_eq!(host.asset_batch_ids("main").unwrap(), [limited.as_str()]);
+        let next = host
+            .register_asset_batch(
+                "main",
+                AssetBatchSpec {
+                    source,
+                    reference,
+                    output,
+                    mode: BatchMode::ExportObj,
+                    memory_limit: 1 << 20,
+                },
+            )
+            .unwrap();
+        assert_eq!(next, "3");
+        host.revoke_window("main").unwrap();
+        shutdown(&reopened);
+
+        let reopened = app(&temp);
+        assert!(
+            reopened
+                .state::<IpcHost>()
+                .asset_batch_ids("main")
+                .unwrap()
+                .is_empty()
+        );
+        shutdown(&reopened);
+    }
+
+    #[test]
+    fn native_pick_ipc_checks_window_and_invalidates_on_edit_and_camera() {
+        let temp = Temp::new();
+        let app = app(&temp);
+        let main = view(&app, "main");
+        let panel = view(&app, "panel");
+        let h = hello(&main);
+        let document = &h["state"]["document_id"];
+        let host = app.state::<IpcHost>();
+        let log = Arc::new(Mutex::new(ScheduledLog::default()));
+        let target = host
+            .attach_surface("main", 1, scheduled_backend(&log), 64, 64)
+            .unwrap();
+        host.attach_surface("panel", 2, scheduled_backend(&log), 64, 64)
+            .unwrap();
+        let redraw = host.schedule_surface("main", target, 64, 64).unwrap();
+        assert!(redraw.wait_idle());
+        let start = || {
+            let response = ipc(
+                &main,
+                json!({
+                    "type":"pick","document_id":document,"origin":[0,0,1],"direction":[0,0,-1]
+                }),
+            )
+            .unwrap();
+            assert_eq!(response["status"], "pending");
+            response["token"].clone()
+        };
+        let poll = |window: &tauri::WebviewWindow<MockRuntime>, token: &Value| {
+            ipc(
+                window,
+                json!({
+                    "type":"poll_pick","document_id":document,"token":token
+                }),
+            )
+            .unwrap()
+        };
+        let token = start();
+        assert_eq!(poll(&panel, &token)["status"], "stale");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let reply = poll(&main, &token);
+            if reply["status"] != "pending" {
+                assert_eq!(reply["status"], "exact");
+                assert!(reply["hit"].is_null());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let token = start();
+        ipc(&main, edit(&h, "1", "0", 11)).unwrap();
+        assert_eq!(poll(&main, &token)["status"], "stale");
+        let token = start();
+        let mut changed = camera();
+        changed[12] = 0.5;
+        ipc(
+            &main,
+            json!({"type":"draw","document_id":document,"camera":changed}),
+        )
+        .unwrap();
+        assert_eq!(poll(&main, &token)["status"], "stale");
+        assert!(redraw.wait_idle());
+
+        let reference = threex_core::AssetRef::new(
+            threex_core::AssetId::from_bytes([7; 16]).unwrap(),
+            1,
+            [8; 32],
+        )
+        .unwrap();
+        let mut update = command(11);
+        update[..4].copy_from_slice(&2u32.to_le_bytes());
+        for at in [32, 36, 40, 44, 48, 52] {
+            update[at..at + 4].copy_from_slice(&1f32.to_le_bytes());
+        }
+        update[56..60].copy_from_slice(&7u32.to_le_bytes());
+        let mut request = edit(&h, "2", "1", 11);
+        update.extend(threex_core::asset_command(11, Some(reference)));
+        request["action"]["commands"] = json!(update);
+        ipc(&main, request).unwrap();
+        assert!(redraw.wait_idle());
+        let token = start();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let reply = poll(&main, &token);
+            if reply["status"] != "pending" {
+                assert_eq!(reply["status"], "incomplete");
+                assert_eq!(reply["unresolved_distance"].as_f64(), Some(0.));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        shutdown(&app);
+    }
+
+    #[test]
     fn scheduled_native_callback_coalesces_pressure_resize_and_retains_destroy() {
         let t = Temp::new();
         let a = app(&t);
@@ -1681,11 +2248,22 @@ mod tests {
             &[p],
         )
         .unwrap();
-        bytes.extend(page);
+        bytes.extend_from_slice(&page);
         let path = t.0.join("asset.bin");
         fs::write(&path, bytes).unwrap();
         let mut edit = edit(&h, "1", "0", 1);
-        let commands = [command(1), asset_command(1, Some(reference)).to_vec()].concat();
+        let mut update = command(1);
+        update[..4].copy_from_slice(&2u32.to_le_bytes());
+        for at in [32, 36, 40, 44, 48, 52] {
+            update[at..at + 4].copy_from_slice(&1f32.to_le_bytes());
+        }
+        update[56..60].copy_from_slice(&7u32.to_le_bytes());
+        let commands = [
+            command(1),
+            update,
+            asset_command(1, Some(reference)).to_vec(),
+        ]
+        .concat();
         edit["action"]["commands"] = json!(commands);
         ipc(&w, edit).unwrap();
         let host = a.state::<IpcHost>();
@@ -1722,7 +2300,8 @@ mod tests {
             "forbidden"
         );
         assert_eq!(
-            tauri::async_runtime::block_on(host.load_asset("main", main, 1, path, false)).unwrap(),
+            tauri::async_runtime::block_on(host.load_asset("main", main, 1, path.clone(), false))
+                .unwrap(),
             threex_storage::AssetLoadStatus::Queued
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1742,6 +2321,142 @@ mod tests {
         let frames = main_log.lock().unwrap().frames.len();
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(main_log.lock().unwrap().frames.len(), frames);
+        #[cfg(all(
+            feature = "asset-job-dialog",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        {
+            use threex_storage::asset_batch::BatchMode;
+            let jobs = view(&a, "panel");
+            host.bind_asset_batch_viewport("main", "panel", 4 << 20)
+                .unwrap();
+            let document = &h["state"]["document_id"];
+            let listing = || {
+                ipc(
+                    &jobs,
+                    json!({"type":"list_asset_batches", "document_id":document}),
+                )
+                .unwrap()
+            };
+            let select = || {
+                let begin = ipc(
+                    &w,
+                    json!({"type":"pick", "document_id":document,
+                    "origin":[0.2, 0.2, 1.0], "direction":[0.0, 0.0, -1.0]}),
+                )
+                .unwrap();
+                let token = &begin["token"];
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    let reply = ipc(
+                        &w,
+                        json!({"type":"poll_pick", "document_id":document, "token":token}),
+                    )
+                    .unwrap();
+                    if reply["status"] != "pending" {
+                        assert_eq!(reply["status"], "exact", "{reply}");
+                        assert_eq!(reply["hit"]["entity"], 1, "{reply}");
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                token.as_str().unwrap().parse::<u64>().unwrap()
+            };
+            assert!(listing()["selection"].is_null());
+            let token = select();
+            let captured = host.batch_selections.lock().unwrap()["panel"].clone();
+            assert_eq!(captured.reference, reference);
+            assert_eq!(captured.source, path);
+            assert_eq!(captured.memory_limit, 4 << 20);
+            assert!(
+                listing()["selection"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&reference.id().to_string())
+            );
+            let commit = |selected| {
+                batch_registration::commit_selection(
+                    &host.ingress,
+                    &host.batch_selections,
+                    &host.batches,
+                    "panel",
+                    selected,
+                    (t.0.join("export"), BatchMode::ExportObj),
+                    Locale::En,
+                )
+            };
+            // The picker callback may arrive after an explicit deselection.
+            ipc(&w, json!({"type":"clear_pick", "document_id":document})).unwrap();
+            host.publish_batch_pick("main", token, Some((reference, Some(path.clone()))))
+                .unwrap();
+            assert!(listing()["selection"].is_null());
+            assert_eq!(
+                commit(&captured).unwrap_err().code,
+                "asset_selection_changed"
+            );
+
+            select();
+            let before_dialog = host.batch_selections.lock().unwrap()["panel"].clone();
+            // Change the selected entity's asset, then pick the replacement
+            // while the previous registration still holds the dialog snapshot.
+            let (replacement, mut replacement_bytes) = AssetManifest::encode(
+                AssetId::from_bytes([9; 16]).unwrap(),
+                1,
+                [0., 0., 0., 1., 1., 0.],
+                offset + p.length,
+                &[p],
+            )
+            .unwrap();
+            replacement_bytes.extend_from_slice(&page);
+            let replacement_path = t.0.join("replacement.bin");
+            fs::write(&replacement_path, replacement_bytes).unwrap();
+            let mut replace = super::tests::edit(&h, "2", "1", 1);
+            replace["action"]["commands"] = json!(asset_command(1, Some(replacement)).to_vec());
+            ipc(&w, replace).unwrap();
+            assert_eq!(
+                tauri::async_runtime::block_on(host.load_asset(
+                    "main",
+                    main,
+                    1,
+                    replacement_path,
+                    false
+                ))
+                .unwrap(),
+                threex_storage::AssetLoadStatus::Queued
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while main_log.lock().unwrap().asset_uploads.len() < 2 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            select();
+            assert_eq!(
+                host.batch_selections.lock().unwrap()["panel"].reference,
+                replacement
+            );
+            assert_eq!(
+                commit(&before_dialog).unwrap_err().code,
+                "asset_selection_changed"
+            );
+            assert_eq!(listing()["jobs"], json!([]));
+            assert!(!t.0.join("export").exists());
+            let current = host.batch_selections.lock().unwrap()["panel"].clone();
+            assert_eq!(commit(&current).unwrap(), "1");
+            assert_eq!(current.memory_limit, 4 << 20);
+            let request = |action| json!({"type":"asset_batch", "job":"1", "action":action, "document_id": document});
+            ipc(&jobs, request("resume")).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let reply = ipc(&jobs, request("inspect")).unwrap();
+                if reply["job"]["status"] == "complete" {
+                    assert_eq!(reply["job"]["completed_pages"], 1);
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "{reply}");
+                std::thread::yield_now();
+            }
+        }
         shutdown(&a);
     }
 }

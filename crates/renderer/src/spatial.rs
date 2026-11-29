@@ -13,7 +13,7 @@ struct Node {
     span: std::ops::Range<usize>,
 }
 #[derive(Default)]
-pub(crate) struct SpatialIndex {
+pub struct SpatialIndex {
     nodes: Vec<Node>,
     leaves: BTreeMap<u32, usize>,
     order: Vec<u32>,
@@ -34,7 +34,7 @@ fn union(a: Bounds, b: Bounds) -> Bounds {
         }
     }))
 }
-pub(crate) fn world_bounds(bounds: [f32; 6], instance: &Instance) -> Bounds {
+pub fn world_bounds(bounds: [f32; 6], instance: &Instance) -> Bounds {
     let mut out = [0.; 6];
     for r in 0..3 {
         let mut min = f64::from(instance.model[3][r]);
@@ -139,11 +139,74 @@ impl SpatialIndex {
         self.rebuild(items);
         true
     }
+    /// Return ray-intersecting leaves and the nearest possible unvisited distance.
+    /// Unknown bounds remain candidates. The direction must be normalized.
+    pub fn ray_candidates(
+        &self,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        mut visits: usize,
+    ) -> (Vec<(u32, f64)>, Option<f64>) {
+        let distance = |bounds: Bounds| {
+            let Some(bounds) = bounds else {
+                return Some(0.);
+            };
+            let mut near = 0f64;
+            let mut far = f64::INFINITY;
+            for axis in 0..3 {
+                let a = f64::from(bounds[axis]) - origin[axis];
+                let b = f64::from(bounds[axis + 3]) - origin[axis];
+                if direction[axis] == 0. {
+                    if a > 0. || b < 0. {
+                        return None;
+                    }
+                } else {
+                    let a = a / direction[axis];
+                    let b = b / direction[axis];
+                    near = near.max(a.min(b));
+                    far = far.min(a.max(b));
+                }
+            }
+            (near <= far).then_some(near)
+        };
+        let mut stack = Vec::new();
+        if let Some(root) = self.nodes.first()
+            && let Some(near) = distance(root.bounds)
+        {
+            stack.push((0, near));
+        }
+        let mut candidates = Vec::new();
+        while visits > 0 {
+            let Some((id, near)) = stack.pop() else { break };
+            visits -= 1;
+            let node = &self.nodes[id];
+            if let Some(source) = node.source {
+                candidates.push((source, near));
+            } else if let Some(children) = node.children {
+                for child in children {
+                    if let Some(near) = distance(self.nodes[child].bounds) {
+                        stack.push((child, near));
+                    }
+                }
+            }
+        }
+        candidates.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let unresolved = stack
+            .into_iter()
+            .map(|(_, near)| near)
+            .min_by(f64::total_cmp);
+        (candidates, unresolved)
+    }
+
     #[cfg(test)]
-    pub fn query(&self, view: Option<&BoundsView>) -> SpatialQuery {
+    pub(crate) fn query(&self, view: Option<&BoundsView>) -> SpatialQuery {
         self.query_budget(view, usize::MAX)
     }
-    pub fn query_budget(&self, view: Option<&BoundsView>, max_visits: usize) -> SpatialQuery {
+    pub(crate) fn query_budget(
+        &self,
+        view: Option<&BoundsView>,
+        max_visits: usize,
+    ) -> SpatialQuery {
         let mut q = SpatialQuery {
             visible: BTreeSet::new(),
             visited: 0,

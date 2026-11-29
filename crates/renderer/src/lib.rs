@@ -4,7 +4,7 @@ mod draw_budget;
 pub mod streaming;
 use draw_budget::DrawAllowance;
 pub use draw_budget::{DrawCost, ViewDrawBudget, ViewDrawStats};
-mod spatial;
+pub mod spatial;
 use cpu_lod::{CpuLodPlanner, CpuLodPolicy, CpuLodStats, InvalidLodPolicy, LodView};
 pub use cut_cache::CutCacheStats;
 mod adaptive_quality;
@@ -83,7 +83,21 @@ use wgpu::util::DeviceExt;
 
 pub mod textured_scene;
 
+/// Work encoded by the most recent render call. Indirect commands may draw zero instances.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FrameWork {
+    pub direct_draws: usize,
+    pub indirect_draws: usize,
+    pub instance_upload_slots: usize,
+    pub instance_upload_bytes: usize,
+    pub bank_copies: usize,
+    pub gather_dispatches: usize,
+    pub gather_index_uploads: usize,
+    pub gather_index_reuses: usize,
+}
+
 pub struct Renderer {
+    frame_work: FrameWork,
     document_textures: Option<textured_scene::DocumentTextures>,
     format: wgpu::TextureFormat,
     textured: Option<textured_scene::TexturedScene>,
@@ -304,6 +318,7 @@ impl Renderer {
             dynamic_resolution: true,
             cluster_lod,
             gather_plans: Default::default(),
+            frame_work: FrameWork::default(),
             instances,
             camera,
             bind,
@@ -778,6 +793,10 @@ impl Renderer {
         })
     }
 
+    pub fn frame_work(&self) -> FrameWork {
+        self.frame_work
+    }
+
     pub fn render(
         &mut self,
         scene: &Scene,
@@ -786,7 +805,9 @@ impl Renderer {
         height: u32,
         vp: &[f32; 16],
     ) {
+        let mut work = FrameWork::default();
         if width == 0 || height == 0 {
+            self.frame_work = work;
             return;
         }
         if self.adaptive_quality.is_some() {
@@ -868,6 +889,8 @@ impl Renderer {
             changed_ranges = updates.ranges;
             self.batches.sync(data, changed_ranges.iter().cloned());
             for range in &changed_ranges {
+                work.instance_upload_slots += range.len();
+                work.instance_upload_bytes += std::mem::size_of_val(&data[range.clone()]);
                 self.queue.write_buffer(
                     &self.instances,
                     (range.start * std::mem::size_of::<Instance>()) as u64,
@@ -899,16 +922,22 @@ impl Renderer {
                             kind,
                             full,
                         ) {
-                            gather::Prepared::Gather { plan, upload } => gather.encode(
-                                &self.device,
-                                &self.queue,
-                                &mut encoder,
-                                kind,
-                                [&self.instances, &self.banks[kind]],
-                                (plan, upload),
-                            ),
+                            gather::Prepared::Gather { plan, upload } => {
+                                work.gather_dispatches += plan.dispatches.len();
+                                let uploaded = gather.encode(
+                                    &self.device,
+                                    &self.queue,
+                                    &mut encoder,
+                                    kind,
+                                    [&self.instances, &self.banks[kind]],
+                                    (plan, upload),
+                                );
+                                work.gather_index_uploads += usize::from(uploaded);
+                                work.gather_index_reuses += usize::from(!uploaded);
+                            }
                             gather::Prepared::Copies(copies) => {
                                 for copy in copies {
+                                    work.bank_copies += 1;
                                     encoder.copy_buffer_to_buffer(
                                         &self.instances,
                                         (copy.source * 80) as u64,
@@ -921,6 +950,7 @@ impl Renderer {
                         }
                     } else {
                         for copy in self.batches.copies(kind, full) {
+                            work.bank_copies += 1;
                             encoder.copy_buffer_to_buffer(
                                 &self.instances,
                                 (copy.source * 80) as u64,
@@ -1390,6 +1420,7 @@ impl Renderer {
                         while remaining != 0 {
                             let dispatch = &dispatches[*dispatch_index];
                             pass.set_vertex_buffer(1, dispatch.visible.slice(..));
+                            work.indirect_draws += 1;
                             pass.draw_indexed_indirect(
                                 &dispatch.args,
                                 *job_index as u64 * frustum::ARG_BYTES,
@@ -1402,6 +1433,7 @@ impl Renderer {
                             }
                         }
                     } else {
+                        work.direct_draws += 1;
                         pass.draw_indexed(0..geometry.count, 0, range);
                     }
                 }
@@ -1414,6 +1446,7 @@ impl Renderer {
                         .and_then(|h| self.asset_pages.get(h))
                         .unwrap_or(&self.asset_manifests[&draw.reference].1);
                     self.bind_asset_mesh(&mut pass, mesh);
+                    work.indirect_draws += 1;
                     pass.draw_indexed_indirect(args, i as u64 * frustum::ARG_BYTES);
                 }
             }
@@ -1426,13 +1459,15 @@ impl Renderer {
                     .unwrap_or(&self.asset_manifests[&reference].1);
                 self.bind_asset_mesh(&mut pass, mesh);
                 if let Some(offset) = indirect_offset {
+                    work.indirect_draws += 1;
                     pass.draw_indexed_indirect(cluster_args.as_ref().unwrap(), offset);
                 } else {
+                    work.direct_draws += 1;
                     pass.draw_indexed(0..mesh.count, 0, range);
                 }
             }
             if let Some(layer) = &self.textured {
-                layer.draw(&mut pass, &self.bind);
+                work.direct_draws += layer.draw(&mut pass, &self.bind);
             }
             self.hierarchy_last_visits = self.hierarchy_view_visits - remaining_visits;
             self.view_draw_stats = allowance.stats();
@@ -1459,6 +1494,7 @@ impl Renderer {
             );
         }
         self.queue.submit([encoder.finish()]);
+        self.frame_work = work;
         if let Some(timing) = &mut self.gpu_timing
             && timing.submitted(&self.queue)
         {

@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ThreeX アセットジョブ</title>
+<style>
+  :root { color-scheme: light dark; font: 14px system-ui; }
+  body { margin: 16px; }
+  h1 { font-size: 1.15rem; margin: 0 0 12px; }
+  nav:not(:empty) { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  li { border: 1px solid GrayText; border-radius: 8px; padding: 8px 10px; display: grid;
+    grid-template-columns: 1fr auto; gap: 4px 8px; align-items: center; }
+  li strong, li div { grid-column: 1 / -1; }
+  li div { display: flex; flex-wrap: wrap; gap: 6px; }
+  progress { width: 100%; }
+  [role="status"] { grid-column: 1 / -1; }
+  [role="alert"]:empty { display: none; }
+</style>
+<main id="jobs"></main>
+<script type="module">
+  import {mountNativeAssetJobs} from './native-asset-jobs.js';
+
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const config = window.batchConfig;
+  const root = document.getElementById('jobs');
+  const report = data => invoke('batch_smoke_report', {report: data});
+  function check(value, message) { if (!value) throw new Error(message); }
+
+  async function until(predicate, allowExpectedError = false) {
+    const deadline = performance.now() + 80000;
+    while (!predicate()) {
+      if (!allowExpectedError) check(!root.querySelector('[role="alert"]')?.textContent, root.querySelector('[role="alert"]')?.textContent);
+      check(performance.now() < deadline, 'job list did not reach the expected state');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+
+  const progress = row => row.querySelector('progress').value;
+  function click(row, action) {
+    const button = row.querySelector(`[data-action="${action}"]`);
+    check(!button.disabled, `${action} unexpectedly disabled`);
+    button.click();
+  }
+
+  async function exercise(row, expected, restoredCount) {
+    await until(() => row.dataset.status === 'paused');
+    if (restoredCount !== undefined) check(progress(row) === restoredCount, 'restored progress mismatch');
+    click(row, 'resume');
+    if (expected === 'running' || expected === 'paused') {
+      await until(() => row.dataset.status === 'running' && progress(row) > 0);
+      check(row.querySelector('[role="status"]').textContent === '処理中…', 'running label missing');
+      if (expected === 'paused') click(row, 'pause');
+    }
+    await until(() => row.dataset.status === expected);
+    if (expected === 'complete') check(progress(row) === config.pages, 'incomplete output');
+    if (expected === 'failed') check(row.dataset.error === 'memory_budget' && progress(row) === 0, 'budget was not enforced');
+    return progress(row);
+  }
+
+  try {
+    const registering = config.phase === 'register';
+    const dialogCase = config.phase.startsWith('dialog-');
+    if (config.phase === 'resume-retry' || config.phase === 'repair-crash') {
+      await mountNativeAssetJobs({root, invoke, locale:'ja'});
+      const rows = root.querySelectorAll('[data-job]');
+      check(rows.length === 1 && rows[0].dataset.job === '1', 'expected only the retry job after restart');
+      if (config.phase === 'repair-crash') {
+        await report({running: await exercise(rows[0], 'running', config.restored.obj)});
+      } else {
+        const obj = await exercise(rows[0], 'complete', config.restored.obj);
+        await report({obj});
+      }
+    } else if (dialogCase) {
+      const clear = config.phase === 'dialog-clear';
+      let stale, pending, firstAttempt = true;
+      const observedInvoke = (command, args) => {
+        if (!firstAttempt || command !== 'register_selected_asset_batch' || args.payload.mode !== 'export_obj') return invoke(command, args);
+        firstAttempt = false;
+        pending = true;
+        void invoke('batch_smoke_change_selection', {clear});
+        return invoke(command, args).catch(error => { stale = error.code; throw error; })
+          .finally(() => { pending = false; });
+      };
+      await mountNativeAssetJobs({root, invoke: observedInvoke, locale:'ja', registration:true});
+      const selected = () => root.querySelector('nav [role="status"]').textContent;
+      const exportButton = root.querySelector('[data-register="export_obj"]');
+      await until(() => !exportButton.disabled && selected().startsWith('29292929'));
+      exportButton.click();
+      await until(() => clear ? selected() === 'アセット未選択' : selected().startsWith('2a2a2a2a'));
+      check(pending, 'the dialog completed before the viewport selection changed');
+      const deadline = performance.now() + 80000;
+      while (pending && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+      check(stale === 'asset_selection_changed', 'stale OBJ request was not rejected');
+      const hello = await invoke('document_ipc', {payload: {type:'hello'}});
+      const list = async () => (await invoke('document_ipc', {payload:{type:'list_asset_batches', document_id:hello.state.document_id}})).jobs;
+      check((await list()).length === 0, 'stale job was durably registered');
+      if (config.phase.startsWith('dialog-retry')) {
+        check(!exportButton.disabled && selected().startsWith('2a2a2a2a'), 'retry selection is unavailable');
+        exportButton.click();
+        await until(() => root.querySelector('[data-job="1"]'));
+        const rows = root.querySelectorAll('[data-job]');
+        check(rows.length === 1 && rows[0].textContent.includes('OBJ出力'), 'retry did not register exactly one OBJ job');
+        if (config.phase === 'dialog-retry-crash') {
+          await report({running: await exercise(rows[0], 'running')});
+        } else {
+          await report({paused: await exercise(rows[0], 'paused')});
+        }
+      } else {
+        if (clear) {
+          check(exportButton.disabled, 'deselected export is enabled');
+          await invoke('batch_smoke_change_selection', {clear:false});
+          await until(() => selected().startsWith('2a2a2a2a'), true);
+        }
+        root.querySelector('[data-register="analyze"]').click();
+        await until(() => root.querySelector('[data-job]'));
+        const row = root.querySelector('[data-job]');
+        await exercise(row, clear ? 'complete' : 'failed');
+        click(row, 'release');
+        await until(() => !row.isConnected);
+        await report({stale:true, memory:true});
+      }
+    } else {
+
+    await mountNativeAssetJobs({root, invoke, locale: 'ja', registration: registering});
+    if (registering) {
+      root.querySelector('[data-register="analyze"]').click();
+      await until(() => root.querySelector('[data-job="1"]'));
+      await until(() => !root.querySelector('[data-register="export_obj"]').disabled);
+      root.querySelector('[data-register="export_obj"]').click();
+      await until(() => root.querySelector('[data-job="2"]'));
+    }
+      const rows = [...root.querySelectorAll('[data-job]')];
+      if (config.phase === 'empty') {
+        check(rows.length === 0 && root.textContent.includes('ジョブはありません'), 'released jobs returned');
+        await report({empty: true});
+      } else {
+        const newRegistration = registering || config.phase === 'resume-registration';
+        check(rows.map(row => row.dataset.job).join(',') === (newRegistration ? '1,2' : '1,2,3'), 'durable job list mismatch');
+        const [analysis, obj, limited] = rows;
+        check(analysis.textContent.includes('解析') && obj.textContent.includes('OBJ出力'), 'mode labels missing');
+        if (config.phase === 'release') {
+          await until(() => analysis.dataset.status === 'complete' && obj.dataset.status === 'complete' && !!limited.dataset.status);
+          check(progress(analysis) === config.pages && progress(obj) === config.pages, 'completed progress missing');
+          for (const row of rows) {
+            click(row, 'release');
+            await until(() => !row.isConnected);
+          }
+          check(root.textContent.includes('ジョブはありません'), 'empty list missing');
+          await report({released: true});
+        } else if (config.phase.startsWith('crash-')) {
+          await report({running: await exercise(config.phase === 'crash-analysis' ? analysis : obj, 'running')});
+        } else {
+          const resumed = config.phase.startsWith('resume');
+          const expected = resumed ? 'complete' : 'paused';
+          const analyzed = await exercise(analysis, expected, config.restored?.analysis);
+          const exported = await exercise(obj, expected, config.restored?.obj);
+          if (resumed && limited) await exercise(limited, 'failed');
+          await report({analysis: analyzed, obj: exported, memory_rejected: resumed && Boolean(limited), restored: resumed});
+        }
+      }
+    }
+  } catch (error) {
+    await report({error: String(error?.message ?? error)});
+  }
+</script>

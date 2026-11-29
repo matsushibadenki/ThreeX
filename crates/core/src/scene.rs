@@ -112,6 +112,18 @@ impl Scene {
             self.store.packed_indices[slot].map(|index| (reference, index))
         })
     }
+    /// Stable entity identifiers paired with visible asset instances.
+    pub fn asset_instances_with_ids(
+        &self,
+    ) -> impl Iterator<Item = (u32, crate::AssetRef, &Instance)> + '_ {
+        self.store.assets.iter().filter_map(|(&slot, &reference)| {
+            Some((
+                self.store.ids[slot]?,
+                reference,
+                &self.packed[self.store.packed_indices[slot]?],
+            ))
+        })
+    }
     pub fn asset_layout_stamp(&self) -> SceneStamp {
         SceneStamp {
             identity: self.identity.clone(),

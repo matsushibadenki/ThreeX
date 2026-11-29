@@ -3,11 +3,21 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
+    sync::Arc,
 };
 use threex_core::{
     AssetRef,
     asset_pages::{AssetManifest, AssetPageError, HEADER_BYTES, ValidatedPage},
 };
+#[cfg(test)]
+pub(crate) mod read_meter {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(crate) static BYTES: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+}
+
 #[derive(Debug)]
 pub enum PageReadError {
     Io(std::io::Error),
@@ -25,25 +35,58 @@ impl From<AssetPageError> for PageReadError {
 }
 pub struct AssetReader {
     file: File,
-    manifest: AssetManifest,
+    manifest: Arc<AssetManifest>,
+    _lease: Option<crate::asset_gc::AssetRevisionLease>,
+    directory: Option<std::path::PathBuf>,
 }
 impl AssetReader {
     pub fn open(path: impl AsRef<Path>, expected: AssetRef) -> Result<Self, PageReadError> {
-        let mut file = File::open(path)?;
+        Self::open_checked(path.as_ref(), expected, |_| Ok(()))
+    }
+
+    pub(crate) fn open_checked(
+        path: &Path,
+        expected: AssetRef,
+        check_metadata: impl FnOnce(usize) -> Result<(), PageReadError>,
+    ) -> Result<Self, PageReadError> {
+        let directory = path.is_dir().then(|| path.to_path_buf());
+        let lease = directory
+            .as_deref()
+            .map(crate::asset_gc::lease_revision_path)
+            .transpose()?;
+        let mut file = if let Some(directory) = &directory {
+            File::open(directory.join(crate::asset_revision::MANIFEST))?
+        } else {
+            File::open(path)?
+        };
         let mut header = [0u8; HEADER_BYTES];
         file.read_exact(&mut header)?;
         let size = AssetManifest::encoded_len(&header)?;
+        check_metadata(size)?;
         let mut bytes = vec![0; size];
         bytes[..HEADER_BYTES].copy_from_slice(&header);
         file.read_exact(&mut bytes[HEADER_BYTES..])?;
+        #[cfg(test)]
+        read_meter::BYTES
+            .with(|meter| meter.update(|(metadata, payload)| (metadata + size as u64, payload)));
         let manifest = AssetManifest::decode(&bytes, expected)?;
         if manifest.decoded_bytes() > threex_core::asset_pages::MAX_DECODED_MANIFEST_BYTES {
             return Err(AssetPageError::Length.into());
         }
-        if file.metadata()?.len() != manifest.file_len() {
+        let expected_length = if directory.is_some() {
+            size as u64
+        } else {
+            manifest.file_len()
+        };
+        if file.metadata()?.len() != expected_length {
             return Err(AssetPageError::Length.into());
         }
-        Ok(Self { file, manifest })
+        Ok(Self {
+            file,
+            manifest: Arc::new(manifest),
+            directory,
+            _lease: lease,
+        })
     }
     /// Reuse authenticated metadata from the same bounded loader lease. Each
     /// payload is still hashed and checked; no global path-based cache is used.
@@ -52,14 +95,30 @@ impl AssetReader {
         expected: AssetRef,
         manifest: AssetManifest,
     ) -> Result<Self, PageReadError> {
+        Self::open_registered(path, expected, Arc::new(manifest))
+    }
+
+    pub(crate) fn open_registered(
+        path: &Path,
+        expected: AssetRef,
+        manifest: Arc<AssetManifest>,
+    ) -> Result<Self, PageReadError> {
         if manifest.reference() != expected {
             return Err(AssetPageError::Format.into());
+        }
+        if path.is_dir() {
+            return Self::open(path, expected);
         }
         let file = File::open(path)?;
         if file.metadata()?.len() != manifest.file_len() {
             return Err(AssetPageError::Length.into());
         }
-        Ok(Self { file, manifest })
+        Ok(Self {
+            file,
+            manifest,
+            directory: None,
+            _lease: None,
+        })
     }
     pub fn manifest(&self) -> &AssetManifest {
         &self.manifest
@@ -84,10 +143,16 @@ impl AssetReader {
     }
     fn read_payload(&mut self, level: u32) -> Result<Vec<u8>, PageReadError> {
         let p = self.manifest.page(level).ok_or(AssetPageError::Format)?;
+        if let Some(directory) = &self.directory {
+            return crate::asset_revision::read_blob(directory, p);
+        }
         // Manifest decode already bounded length to MAX_PAGE_BYTES (1 MiB).
         self.file.seek(SeekFrom::Start(p.offset))?;
         let mut bytes = vec![0; p.length as usize];
         self.file.read_exact(&mut bytes)?;
+        #[cfg(test)]
+        read_meter::BYTES
+            .with(|meter| meter.update(|(metadata, payload)| (metadata, payload + p.length)));
         Ok(bytes)
     }
 }

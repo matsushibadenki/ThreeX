@@ -100,3 +100,8 @@ export class WebGPURenderer {
  render(scene,camera){if(!this.runtime)throw Error('Call await renderer.init() first');if(!(camera instanceof PerspectiveCamera))throw Error('Expected PerspectiveCamera');const state=cameraState(camera);const batch=this.bridge.encode(scene);this.runtime.render_camera(batch.bytes,state.nodes,state.projection,this.domElement.width,this.domElement.height);batch.commit();}
  dispose(){this.runtime?.free();this.runtime=null;this.bridge=new CommandBridge();}
 }
+
+export { bindNativePicking } from "./native-picking.js";
+export { bindNativeAssetBatch } from "./native-asset-batch.js";
+
+export { mountNativeAssetJobs } from "./native-asset-jobs.js";

@@ -15,10 +15,22 @@ use threex_core::{
 pub struct HierarchyAssetReader {
     file: File,
     manifest: HierarchyManifest,
+    _lease: Option<crate::asset_gc::AssetRevisionLease>,
+    directory: Option<PathBuf>,
 }
 impl HierarchyAssetReader {
     pub fn open(path: impl AsRef<Path>, expected: AssetRef) -> Result<Self, PageReadError> {
-        let mut file = File::open(path)?;
+        let path = path.as_ref();
+        let directory = path.is_dir().then(|| path.to_path_buf());
+        let lease = directory
+            .as_deref()
+            .map(crate::asset_gc::lease_revision_path)
+            .transpose()?;
+        let mut file = if let Some(directory) = &directory {
+            File::open(directory.join(crate::asset_revision::MANIFEST))?
+        } else {
+            File::open(path)?
+        };
         let mut header = [0; HEADER_BYTES];
         file.read_exact(&mut header)?;
         let len = HierarchyManifest::encoded_len(&header)?;
@@ -26,11 +38,26 @@ impl HierarchyAssetReader {
         bytes[..HEADER_BYTES].copy_from_slice(&header);
         file.read_exact(&mut bytes[HEADER_BYTES..])?;
         let manifest = HierarchyManifest::decode(&bytes, expected)?;
-        if file.metadata()?.len() != manifest.file_len() {
+        let expected_length = if directory.is_some() {
+            len as u64
+        } else {
+            manifest.file_len()
+        };
+        if file.metadata()?.len() != expected_length {
             return Err(AssetPageError::Length.into());
         }
-        Ok(Self { file, manifest })
+        Ok(Self {
+            file,
+            manifest,
+            directory,
+            _lease: lease,
+        })
     }
+    pub(super) fn shares_pages_with(&self, root: &Path) -> bool {
+        self.directory.as_deref().and_then(Path::parent) == Some(root)
+            && !self.manifest.is_quantized()
+    }
+
     pub fn manifest(&self) -> &HierarchyManifest {
         &self.manifest
     }
@@ -45,6 +72,11 @@ impl HierarchyAssetReader {
             return Err(AssetPageError::Format.into());
         }
         let p = self.manifest.page(node).ok_or(AssetPageError::Format)?;
+        if let Some(directory) = &self.directory {
+            return Ok(self
+                .manifest
+                .decode_page(node, crate::asset_revision::read_blob(directory, p)?)?);
+        }
         self.file.seek(SeekFrom::Start(p.offset))?;
         let mut bytes = vec![0; p.length as usize];
         self.file.read_exact(&mut bytes)?;
@@ -255,6 +287,94 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn sparse_edit_regenerates_only_leaf_and_ancestors() {
+        use crate::asset_edit::{AssetEditError, EditBudget, decode};
+        let temp = Temp::new();
+        let path = temp.0.join("edit.a4");
+        let source = source();
+        let reference = write_quantized_hierarchy_asset(
+            &path,
+            AssetId::from_bytes([52; 16]).unwrap(),
+            1,
+            &source,
+            1 << 20,
+        )
+        .unwrap();
+        let mut reader = HierarchyAssetReader::open(&path, reference).unwrap();
+        let leaf = reader
+            .manifest()
+            .hierarchy()
+            .nodes()
+            .iter()
+            .position(|n| n.children.is_empty())
+            .unwrap();
+        let mesh = decode(&reader.read_page(reference, leaf as u32).unwrap());
+        let mut edited = mesh.clone();
+        let [a, b, _] = edited.triangles[0].map(|index| edited.vertices[index as usize]);
+        edited.vertices[edited.triangles[0][0] as usize] =
+            std::array::from_fn(|i| (a[i] + b[i]) * 0.5);
+        let leaves = std::collections::BTreeMap::from([(leaf as u32, edited.clone())]);
+        let budget = EditBudget {
+            max_pages: 8,
+            max_source_reads: 8,
+            max_total_triangles: 64,
+            simplify: SimplifyBudget {
+                target_triangles: 2,
+                max_error: 2.,
+                max_attempts: 16,
+                max_input_triangles: 32,
+            },
+        };
+
+        let nodes = reader.manifest().hierarchy().nodes();
+        let mut path_nodes = vec![leaf as u32];
+        let mut child = leaf;
+        while let Some(parent) = nodes.iter().position(|node| node.children.contains(&child)) {
+            path_nodes.push(parent as u32);
+            child = parent;
+        }
+        path_nodes.sort_unstable();
+        let unrelated = nodes
+            .iter()
+            .enumerate()
+            .find(|(id, node)| {
+                node.children.is_empty()
+                    && !path_nodes.contains(&(*id as u32))
+                    && !path_nodes
+                        .iter()
+                        .any(|&parent| nodes[parent as usize].children.contains(id))
+            })
+            .unwrap()
+            .0 as u32;
+        let page = reader.manifest().page(unrelated).unwrap();
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(page.offset)).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        let draft = reader.prepare_edit(leaves.clone(), budget).unwrap();
+        assert_eq!(draft.source, reference);
+        assert_eq!(
+            draft.replacements.keys().copied().collect::<Vec<_>>(),
+            path_nodes
+        );
+        assert_eq!(draft.replacements[&(leaf as u32)].mesh, edited);
+        assert!(!draft.replacements.contains_key(&unrelated));
+        assert!(matches!(
+            reader.prepare_edit(
+                leaves,
+                EditBudget {
+                    max_source_reads: 0,
+                    ..budget
+                }
+            ),
+            Err(AssetEditError::Budget)
+        ));
+        assert_eq!(
+            decode(&reader.read_page(reference, leaf as u32).unwrap()),
+            mesh
+        );
+    }
+
     #[test]
     #[ignore = "warm filesystem cache benchmark"]
     fn compressed_grid_read_comparison() {

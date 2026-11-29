@@ -29,6 +29,36 @@ impl Locale {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
+    ClearPick {
+        document_id: String,
+        #[serde(default)]
+        locale: Locale,
+    },
+    ListAssetBatches {
+        document_id: String,
+        #[serde(default)]
+        locale: Locale,
+    },
+    AssetBatch {
+        document_id: String,
+        job: String,
+        action: BatchAction,
+        #[serde(default)]
+        locale: Locale,
+    },
+    Pick {
+        document_id: String,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        #[serde(default)]
+        locale: Locale,
+    },
+    PollPick {
+        document_id: String,
+        token: String,
+        #[serde(default)]
+        locale: Locale,
+    },
     Draw {
         document_id: String,
         camera: [f32; 16],
@@ -68,6 +98,15 @@ pub enum IpcRequest {
         locale: Locale,
     },
 }
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchAction {
+    Inspect,
+    Pause,
+    Resume,
+    Release,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditAction {
@@ -190,6 +229,21 @@ impl ErrorDto {
                 "GPUメモリが不足しています。描画面を再接続してください",
                 "GPU内存不足，请重新连接绘图表面",
             ),
+            "asset_selection_unavailable" => (
+                "Select an asset first",
+                "アセットを選択してください",
+                "请先选择资产",
+            ),
+            "asset_selection_changed" => (
+                "The selected asset changed",
+                "選択中のアセットが変わりました",
+                "所选资产已更改",
+            ),
+            "output_unavailable" => (
+                "The output folder is unavailable",
+                "出力先のフォルダを利用できません",
+                "输出文件夹不可用",
+            ),
             "forbidden" => (
                 "Access denied",
                 "アクセスが許可されていません",
@@ -293,6 +347,22 @@ impl From<WorkerState> for StateDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcReply {
+    AssetBatches {
+        jobs: Vec<super::AssetBatchStatus>,
+        selection: Option<String>,
+    },
+    AssetBatch {
+        job: super::AssetBatchStatus,
+    },
+    PickCleared,
+    Picking {
+        token: String,
+        status: &'static str,
+        hit: Option<PickHitDto>,
+        unresolved_distance: Option<f64>,
+        state: StateDto,
+    },
+
     Frame {
         status: &'static str,
         state: StateDto,
@@ -323,4 +393,12 @@ pub enum IpcReply {
         version: u32,
         state: StateDto,
     },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PickHitDto {
+    pub entity: u32,
+    pub page: u32,
+    pub triangle: usize,
+    pub distance: f64,
 }

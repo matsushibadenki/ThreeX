@@ -40,10 +40,10 @@ pub enum PickResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidPick;
 
-type Vec3 = [f64; 3];
-struct Ray {
-    origin: Vec3,
-    direction: Vec3,
+pub(crate) type Vec3 = [f64; 3];
+pub(crate) struct Ray {
+    pub origin: Vec3,
+    pub direction: Vec3,
 }
 
 impl AssetReader {
@@ -56,24 +56,20 @@ impl AssetReader {
         model: &[[f32; 4]; 4],
         mut budget: PickBudget,
     ) -> Result<PickResult, InvalidPick> {
-        if origin
-            .iter()
-            .chain(&direction)
-            .chain(model.iter().flatten())
-            .any(|v| !v.is_finite())
+        self.pick_remaining(&Ray::new(origin, direction)?, model, &mut budget)
+    }
+
+    pub(crate) fn pick_remaining(
+        &mut self,
+        ray: &Ray,
+        model: &[[f32; 4]; 4],
+        budget: &mut PickBudget,
+    ) -> Result<PickResult, InvalidPick> {
+        if model.iter().flatten().any(|v| !v.is_finite())
             || model.map(|column| column[3]) != [0., 0., 0., 1.]
         {
             return Err(InvalidPick);
         }
-        let direction = direction.map(f64::from);
-        let length = dot(direction, direction).sqrt();
-        if length == 0. {
-            return Err(InvalidPick);
-        }
-        let ray = Ray {
-            origin: origin.map(f64::from),
-            direction: direction.map(|v| v / length),
-        };
         let Some(root_distance) = ray.bounds(self.manifest().bounds(), model) else {
             return Ok(PickResult::Exact(None));
         };
@@ -152,6 +148,21 @@ impl AssetReader {
 }
 
 impl Ray {
+    pub fn new(origin: [f32; 3], direction: [f32; 3]) -> Result<Self, InvalidPick> {
+        if origin.iter().chain(&direction).any(|v| !v.is_finite()) {
+            return Err(InvalidPick);
+        }
+        let direction = direction.map(f64::from);
+        let length = dot(direction, direction).sqrt();
+        if length == 0. {
+            return Err(InvalidPick);
+        }
+        Ok(Self {
+            origin: origin.map(f64::from),
+            direction: direction.map(|v| v / length),
+        })
+    }
+
     fn bounds(&self, bounds: [f32; 6], model: &[[f32; 4]; 4]) -> Option<f64> {
         let mut low = [f64::INFINITY; 3];
         let mut high = [f64::NEG_INFINITY; 3];

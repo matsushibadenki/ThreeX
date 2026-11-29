@@ -285,7 +285,7 @@ impl Gather {
         kind: usize,
         buffers: [&wgpu::Buffer; 2],
         input: (&Partition, bool),
-    ) {
+    ) -> bool {
         let (plan, upload) = input;
         let [source, destination] = buffers;
         let count = plan.tasks.len();
@@ -303,7 +303,8 @@ impl Gather {
             }));
         }
         let buffer = self.tasks[kind].as_ref().unwrap();
-        if upload || reallocated {
+        let uploaded = upload || reallocated;
+        if uploaded {
             queue.write_buffer(buffer, 0, bytemuck::cast_slice(&plan.tasks));
         }
         let binding = |buffer, range: std::ops::Range<u64>| {
@@ -344,6 +345,7 @@ impl Gather {
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups((dispatch.tasks.len() as u32).div_ceil(64), 1, 1);
         }
+        uploaded
     }
 }
 

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<title>ビューポート選択</title>
+<button data-x="0.2">アセット A</button>
+<button data-x="4.2">アセット B</button>
+<button id="clear">選択解除</button>
+<p id="status" role="status"></p>
+<script type="module">
+  import {bindNativePicking} from './native-picking.js';
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const hello = await invoke('document_ipc', {payload: {type:'hello', locale:'ja'}});
+  const picking = bindNativePicking(document.body, {
+    invoke, documentId: hello.state.document_id, locale: 'ja',
+    statusElement: document.getElementById('status'),
+    rayForPointer: ({target}) => target.dataset.x ? {origin:[Number(target.dataset.x), 0.2, 1], direction:[0, 0, -1]} : null,
+  });
+  document.getElementById('clear').addEventListener('click', () => picking.invalidate());
+  window.changeDialogSelection = (clear) => {
+    document.querySelector(clear ? '#clear' : '[data-x="4.2"]').click();
+  };
+  document.querySelector('[data-x="0.2"]').click();
+</script>

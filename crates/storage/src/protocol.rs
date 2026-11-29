@@ -38,6 +38,32 @@ pub struct ProtocolRequest {
     pub sequence: u64,
     pub action: ProtocolAction,
 }
+/// Trusted request for activating a published revision of an entity's current asset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetRevisionRequest {
+    pub protocol_version: u32,
+    pub document_id: DocumentId,
+    pub session_id: SessionId,
+    pub sequence: u64,
+    pub expected_revision: u64,
+    pub entity: u32,
+    pub revision: threex_core::AssetRef,
+}
+impl AssetRevisionRequest {
+    pub(crate) fn protocol(&self) -> ProtocolRequest {
+        ProtocolRequest {
+            protocol_version: self.protocol_version,
+            document_id: self.document_id,
+            session_id: self.session_id,
+            sequence: self.sequence,
+            action: ProtocolAction::Commit {
+                expected_revision: self.expected_revision,
+                commands: threex_core::asset_command(self.entity, Some(self.revision)).to_vec(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtocolReceipt {
     pub revision: u64,

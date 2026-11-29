@@ -47,6 +47,7 @@ pub struct PageSelection {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PagePoolStatus {
+    /// Total bytes charged to the pool, including resident and pending pages.
     pub reserved_bytes: u64,
     pub resident_bytes: u64,
     pub pending_pages: usize,

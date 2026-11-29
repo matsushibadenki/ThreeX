@@ -1,7 +1,14 @@
 //! Native persistence host. Document format lives in core; filesystem stays here.
+pub mod asset_batch;
+pub mod asset_edit;
+
+pub mod asset_gc;
 mod asset_loader;
 pub mod asset_pages;
+pub mod asset_revision;
+
 pub mod picking;
+pub mod scene_picking;
 
 pub mod hierarchy_asset;
 pub mod hierarchy_builder;
@@ -13,7 +20,8 @@ mod journal;
 mod protocol;
 pub use identity::{new_asset_id, new_session_id};
 pub use protocol::{
-    ProtocolAction, ProtocolFailure, ProtocolReceipt, ProtocolRequest, REQUEST_PROTOCOL_VERSION,
+    AssetRevisionRequest, ProtocolAction, ProtocolFailure, ProtocolReceipt, ProtocolRequest,
+    REQUEST_PROTOCOL_VERSION,
 };
 mod worker;
 pub use journal::AutosaveDocument;
@@ -38,6 +46,7 @@ pub enum StorageError {
     GenerationExhausted,
     StaleSave { latest_revision: u64 },
     JournalActive,
+    AssetRevisionUnavailable,
     JournalCorrupt,
     IdentityMismatch,
     UnsupportedRequestProtocol,

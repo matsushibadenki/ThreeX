@@ -1,0 +1,597 @@
+use super::*;
+use crate::{asset_pages::read_meter, hierarchy_asset::write_hierarchy_asset};
+use std::time::Duration;
+use threex_core::{
+    AssetId, Document, DocumentId, asset_command,
+    cluster_builder::SimplifiedClusters,
+    lod_hierarchy::{LodHierarchy, LodNode},
+    simplify::{SimplifiedMesh, SimplifyStop},
+};
+use threex_renderer::{Renderer, asset_pages::PageAdmission, resource_handles::ResourcePool};
+
+const PAGES: usize = 31;
+
+fn fixture(pages: usize) -> SimplifiedClusters {
+    const TRIANGLES_PER_PAGE: usize = 256;
+    // Every split tiles its parent exactly. Build the hierarchy first, then
+    // tessellate each node independently to give each page a unique payload.
+    let mut regions = vec![[[-0.95, -0.8, 0.], [0.95, -0.8, 0.], [0., 0.9, 0.]]];
+    let split = |[a, b, c]: [[f32; 3]; 3]| {
+        let midpoint = std::array::from_fn(|axis| (a[axis] + b[axis]) * 0.5);
+        [[a, midpoint, c], [midpoint, b, c]]
+    };
+    let mut nodes = Vec::new();
+    let mut vertices = Vec::new();
+    let mut meshes = Vec::new();
+    for id in 0..pages {
+        let region = regions[id];
+        let children = if 2 * id + 1 < pages {
+            regions.extend(split(region));
+            vec![2 * id + 1, 2 * id + 2]
+        } else {
+            vec![]
+        };
+        nodes.push(LodNode {
+            bounds: std::array::from_fn(|lane| {
+                let axis = lane % 3;
+                let coordinates = region.map(|vertex| vertex[axis]);
+                if lane < 3 {
+                    coordinates.into_iter().reduce(f32::min).unwrap()
+                } else {
+                    coordinates.into_iter().reduce(f32::max).unwrap()
+                }
+            }),
+            error: if children.is_empty() { 0. } else { 1. },
+            page: id as u32,
+            children,
+        });
+        let mut tiles = vec![region];
+        while tiles.len() < TRIANGLES_PER_PAGE {
+            tiles = tiles.into_iter().flat_map(split).collect();
+        }
+        let triangles = tiles
+            .into_iter()
+            .map(|tile| {
+                let first = vertices.len() as u32;
+                vertices.extend(tile);
+                [first, first + 1, first + 2]
+            })
+            .collect();
+        meshes.push(SimplifiedMesh {
+            triangles,
+            error: 0.,
+            vertex_remap: Default::default(),
+            attempts: 0,
+            stop: SimplifyStop::Target,
+        });
+    }
+    SimplifiedClusters {
+        vertices,
+        hierarchy: LodHierarchy::new(nodes, pages).unwrap(),
+        meshes,
+    }
+}
+
+struct MeteredDisk {
+    started: mpsc::Sender<()>,
+    reads: mpsc::Sender<(u64, u64)>,
+    gate: Arc<Mutex<()>>,
+}
+
+impl PageSource for MeteredDisk {
+    fn read(&self, path: &Path, reference: AssetRef, level: u32) -> Loaded {
+        self.read_known(path, reference, level, None)
+    }
+
+    fn read_known(
+        &self,
+        path: &Path,
+        reference: AssetRef,
+        level: u32,
+        known: Option<&AssetManifest>,
+    ) -> Loaded {
+        self.started.send(()).unwrap();
+        // Pause only before I/O to observe a reproducibly full waiting queue.
+        drop(self.gate.lock().unwrap());
+        read_meter::BYTES.set((0, 0));
+        let loaded = DiskSource.read_known(path, reference, level, known);
+        self.reads.send(read_meter::BYTES.get()).unwrap();
+        loaded
+    }
+}
+
+fn document(reference: AssetRef) -> Document {
+    let mut doc = Document::default();
+    doc.bind_document_id(DocumentId::from_bytes([92; 16]).unwrap())
+        .unwrap();
+    let mut create = [0u8; 64];
+    create[0] = 1;
+    create[4] = 1;
+    let mut update = create;
+    update[0] = 2;
+    update[56] = 7;
+    for offset in [32, 36, 40, 44, 48, 52] {
+        update[offset..offset + 4].copy_from_slice(&1f32.to_le_bytes());
+    }
+    doc.commit(
+        0,
+        &[create, update, asset_command(1, Some(reference))].concat(),
+    )
+    .unwrap();
+    doc
+}
+
+fn image(renderer: &mut Renderer, document: &Document, texture: &wgpu::Texture) -> Vec<u8> {
+    image_at(renderer, document, texture, camera(0., 0.75))
+}
+
+fn camera(x: f32, zoom: f32) -> [f32; 16] {
+    let mut camera = [0.; 16];
+    for (index, value) in [
+        (0, zoom),
+        (5, zoom),
+        (10, 0.25),
+        (12, x),
+        (14, 0.5),
+        (15, 1.),
+    ] {
+        camera[index] = value;
+    }
+    camera
+}
+
+fn image_at(
+    renderer: &mut Renderer,
+    document: &Document,
+    texture: &wgpu::Texture,
+    camera: [f32; 16],
+) -> Vec<u8> {
+    renderer.render(
+        document.scene(),
+        &texture.create_view(&Default::default()),
+        64,
+        64,
+        &camera,
+    );
+    let bytes_per_row = 256;
+    let readback = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 64 * u64::from(bytes_per_row),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = renderer.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    renderer.queue.submit([encoder.finish()]);
+    let (send, recv) = mpsc::channel();
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| send.send(r).unwrap());
+    renderer
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    recv.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    readback.slice(..).get_mapped_range().to_vec()
+}
+
+#[test]
+#[ignore = "G08-C requires a hardware GPU adapter"]
+fn hardware_disk_queue_preserves_parent_lod() {
+    let temp = crate::tests::Temp::new();
+    let path = temp.0.join("g08.threex");
+    let reference = write_hierarchy_asset(
+        &path,
+        AssetId::from_bytes([91; 16]).unwrap(),
+        1,
+        &fixture(PAGES),
+        1 << 20,
+    )
+    .unwrap();
+    let document = document(reference);
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("G08-C"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut renderer = Renderer::new(device, queue, format);
+
+    let (completion_tx, completion_rx) = mpsc::sync_channel(ASSET_LOAD_CAPACITY as usize);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (read_tx, read_rx) = mpsc::channel();
+    let gate = Arc::new(Mutex::new(()));
+    let loader = Loader::new(
+        completion_tx,
+        Arc::new(MeteredDisk {
+            started: started_tx,
+            reads: read_tx,
+            gate: gate.clone(),
+        }),
+    )
+    .unwrap();
+    let mut tickets = ResourcePool::<()>::new(ASSET_LOAD_CAPACITY);
+    let timeout = Duration::from_secs(5);
+    let task = |ticket, level, manifest| Task {
+        priority: 0.,
+        cancelled: false,
+        ticket,
+        path: path.clone(),
+        reference,
+        level,
+        manifest,
+    };
+    let receive = || {
+        let Envelope::Asset(completion) = completion_rx.recv_timeout(timeout).unwrap() else {
+            panic!("expected native disk completion");
+        };
+        completion
+    };
+    let root_ticket = tickets.reserve().unwrap();
+    loader.submit(task(root_ticket, 0, None)).unwrap();
+    started_rx.recv_timeout(timeout).unwrap();
+    let root = receive();
+    assert_eq!(root.ticket, root_ticket);
+    tickets.release(root.ticket);
+    let manifest = Arc::new(root.loaded.manifest.unwrap());
+    let page_bytes = manifest.page(0).unwrap().length;
+    let metadata_bytes = manifest.page(0).unwrap().offset;
+    assert_eq!(
+        read_rx.recv_timeout(timeout).unwrap(),
+        (metadata_bytes, page_bytes)
+    );
+    let hashes: std::collections::HashSet<_> = (0..PAGES as u32)
+        .map(|id| manifest.page(id).unwrap().hash)
+        .collect();
+    assert_eq!(hashes.len(), PAGES);
+    assert!(manifest.file_len() - metadata_bytes > 2 * page_bytes);
+
+    let gpu_budget = 2 * page_bytes;
+    renderer.set_asset_page_budget(gpu_budget, 2);
+    let upload = |renderer: &mut Renderer, level, page: ValidatedPage| {
+        let bytes = (page.vertex_bytes().len() + page.index_bytes().len()) as u64;
+        assert!(bytes <= page_bytes);
+        let PageAdmission::Load(request) = renderer
+            .request_asset_page(&document, 1, (*manifest).clone(), level)
+            .unwrap()
+        else {
+            panic!("expected upload reservation")
+        };
+        assert!(renderer.asset_page_status().reserved_bytes <= gpu_budget);
+        renderer
+            .complete_asset_page(&document, request, Ok(page))
+            .unwrap();
+        assert!(renderer.asset_page_status().resident_bytes <= gpu_budget);
+        bytes
+    };
+    let mut uploaded = upload(&mut renderer, 0, root.loaded.page.unwrap());
+    let parent = image(&mut renderer, &document, &target);
+    assert!(
+        parent
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel != &parent[..4])
+    );
+
+    // Exercise the native lane with the same eight outstanding leases used by
+    // the worker. Pause both readers to make the physical waiting depth exact.
+    let guard = gate.lock().unwrap();
+    for level in 1..=ASSET_LOAD_THREADS as u32 {
+        loader
+            .submit(task(
+                tickets.reserve().unwrap(),
+                level,
+                Some(manifest.clone()),
+            ))
+            .unwrap();
+    }
+    for _ in 0..ASSET_LOAD_THREADS {
+        started_rx.recv_timeout(timeout).unwrap();
+    }
+    for level in ASSET_LOAD_THREADS as u32 + 1..=ASSET_LOAD_CAPACITY {
+        loader
+            .submit(task(
+                tickets.reserve().unwrap(),
+                level,
+                Some(manifest.clone()),
+            ))
+            .unwrap();
+    }
+    let waiting = loader.queue.0.lock().unwrap().0.len();
+    assert_eq!(waiting + ASSET_LOAD_THREADS, ASSET_LOAD_CAPACITY as usize);
+    assert!(tickets.reserve().is_none());
+    drop(guard);
+
+    let mut payload_bytes = page_bytes;
+    let mut rejected = 0;
+    // Completions can arrive out of order. Admit only the first root child,
+    // then verify that every other loaded page is denied by the GPU pool.
+    let mut details = (0..ASSET_LOAD_CAPACITY)
+        .map(|_| receive())
+        .collect::<Vec<_>>();
+    details.sort_unstable_by_key(|completion| completion.level);
+    for completion in details {
+        let (metadata, payload) = read_rx.recv_timeout(timeout).unwrap();
+        assert_eq!((metadata, payload), (0, page_bytes));
+        payload_bytes += payload;
+        tickets.release(completion.ticket);
+        let page = completion.loaded.page.unwrap();
+        if completion.level == 1 {
+            uploaded += upload(&mut renderer, 1, page);
+        } else {
+            assert_eq!(
+                renderer.request_asset_page(&document, 1, (*manifest).clone(), completion.level),
+                Err(PageFailure::Capacity)
+            );
+            rejected += 1;
+        }
+        assert!(renderer.asset_page_status().reserved_bytes <= gpu_budget);
+    }
+    assert_eq!(rejected, ASSET_LOAD_CAPACITY - 1);
+    assert_eq!(
+        payload_bytes,
+        (1 + u64::from(ASSET_LOAD_CAPACITY)) * page_bytes
+    );
+    assert_eq!(uploaded, gpu_budget);
+    assert_eq!(renderer.asset_page_status().resident_bytes, gpu_budget);
+    assert_eq!(image(&mut renderer, &document, &target), parent);
+    assert!(pollster::block_on(renderer.device.pop_error_scope()).is_none());
+    println!(
+        "G08-C disk: pages={PAGES} waiting={waiting} active={ASSET_LOAD_THREADS} payload_read={payload_bytes} metadata_read={metadata_bytes} uploaded={uploaded} resident={gpu_budget} rejected={rejected}"
+    );
+}
+
+#[test]
+#[ignore = "G08-D requires a hardware GPU adapter"]
+fn hardware_ssd_camera_cold_warm() {
+    use std::time::Instant;
+    use threex_renderer::streaming::{self, RequestBudget, StreamingView};
+
+    const SIZES: [usize; 3] = [127, 1023, 4095];
+    const GPU_PAGES: u32 = 12;
+    const PATH: [(f32, f32); 9] = [
+        (0., 0.75),
+        (0.65, 1.65),
+        (1.35, 2.5),
+        (0.6, 3.),
+        (0., 3.),
+        (-0.6, 3.),
+        (-1.35, 2.5),
+        (-0.65, 1.65),
+        (0., 0.75),
+    ];
+    let temp = crate::tests::Temp::new();
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let adapter_info = adapter.get_info();
+    assert_ne!(adapter_info.device_type, wgpu::DeviceType::Cpu);
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("G08-D"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let (completion_tx, completion_rx) = mpsc::sync_channel(ASSET_LOAD_CAPACITY as usize);
+    let loader = Loader::new(completion_tx, Arc::new(DiskSource)).unwrap();
+    println!(
+        "adapter={adapter_info:?} target=64x64 gpu_pages={GPU_PAGES} poses={}",
+        PATH.len()
+    );
+    println!(
+        "pages,file_bytes,manifest_sha256,trial,phase,first_visible_ms,hits,requests,hit_pct,io_count,io_bytes,io_p50_ms,io_p95_ms,io_p99_ms,io_max_ms"
+    );
+    for pages in SIZES {
+        let path = temp.0.join(format!("g08-d-{pages}.threex"));
+        let reference = write_hierarchy_asset(
+            &path,
+            AssetId::from_bytes([93; 16]).unwrap(),
+            1,
+            &fixture(pages),
+            64 << 20,
+        )
+        .unwrap();
+        let file_bytes = std::fs::metadata(&path).unwrap().len();
+        let document = document(reference);
+        let mut tickets = ResourcePool::<()>::new(1);
+        let mut load = |level, known| {
+            let ticket = tickets.reserve().unwrap();
+            let start = Instant::now();
+            loader
+                .submit(Task {
+                    priority: 0.,
+                    cancelled: false,
+                    ticket,
+                    path: path.clone(),
+                    reference,
+                    level,
+                    manifest: known,
+                })
+                .unwrap();
+            let Envelope::Asset(result) =
+                completion_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected native disk completion")
+            };
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            assert_eq!((result.ticket, result.level), (ticket, level));
+            assert!(tickets.release(ticket));
+            (result.loaded, elapsed)
+        };
+
+        for trial in 1..=3 {
+            let mut renderer = Renderer::new(device.clone(), queue.clone(), format);
+            let gpu_budget = u64::from(GPU_PAGES) * 12_288;
+            renderer.set_asset_page_budget(gpu_budget, GPU_PAGES);
+            let mut manifest: Option<Arc<AssetManifest>> = None;
+            let mut expected_plan = Vec::new();
+            let mut cold_hits = 0;
+            for warm in [false, true] {
+                let mut samples = Vec::new();
+                let mut io_bytes = 0;
+                let mut hits = 0;
+                let mut requests = 1;
+                let first = Instant::now();
+                if warm {
+                    let known = manifest.as_ref().unwrap();
+                    assert!(matches!(
+                        renderer.request_asset_page(&document, 1, (**known).clone(), 0),
+                        Ok(PageAdmission::Resident(_))
+                    ));
+                    hits += 1;
+                } else {
+                    let (loaded, ms) = load(0, None);
+                    let known = Arc::new(loaded.manifest.unwrap());
+                    let root = known.page(0).unwrap();
+                    io_bytes += root.offset + root.length;
+                    samples.push(ms);
+                    let PageAdmission::Load(request) = renderer
+                        .request_asset_page(&document, 1, (*known).clone(), 0)
+                        .unwrap()
+                    else {
+                        panic!("empty GPU cache must miss")
+                    };
+                    renderer
+                        .complete_asset_page(&document, request, loaded.page)
+                        .unwrap();
+                    manifest = Some(known);
+                }
+                let picture = image_at(
+                    &mut renderer,
+                    &document,
+                    &target,
+                    camera(PATH[0].0, PATH[0].1),
+                );
+                let first_visible = first.elapsed().as_secs_f64() * 1000.;
+                assert!(
+                    picture
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel != &picture[..4])
+                );
+                let known = manifest.as_ref().unwrap();
+                let hashes: std::collections::HashSet<_> = (0..pages as u32)
+                    .map(|level| known.page(level).unwrap().hash)
+                    .collect();
+                assert_eq!(hashes.len(), pages);
+                let metadata_hash = reference
+                    .hash()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                for (pose, (x, zoom)) in PATH.into_iter().enumerate() {
+                    let vp = camera(x, zoom);
+                    // Keep the same streaming budget at each camera pose.
+                    let plan = streaming::plan(
+                        known,
+                        &threex_core::identity(),
+                        StreamingView {
+                            camera: vp.map(f32::to_bits),
+                            size: [64; 2],
+                            error_pixels: 1f32.to_bits(),
+                        },
+                        &mut RequestBudget {
+                            requests: 32,
+                            visits: 64,
+                            bytes: 32 * 12_288,
+                        },
+                    );
+                    assert!(!plan.pages.is_empty());
+                    if warm {
+                        assert_eq!(plan.pages, expected_plan[pose]);
+                    } else {
+                        expected_plan.push(plan.pages.clone());
+                    }
+                    for level in plan.pages {
+                        requests += 1;
+                        match renderer.request_asset_page(&document, 1, (**known).clone(), level) {
+                            Ok(PageAdmission::Resident(_)) => hits += 1,
+                            admission => {
+                                // Native disk loading can precede final GPU admission.
+                                let (loaded, ms) = load(level, Some(known.clone()));
+                                samples.push(ms);
+                                io_bytes += known.page(level).unwrap().length;
+                                let page = loaded.page.unwrap();
+                                match admission {
+                                    Ok(PageAdmission::Load(request)) => {
+                                        renderer
+                                            .complete_asset_page(&document, request, Ok(page))
+                                            .unwrap();
+                                    }
+                                    Err(PageFailure::Capacity) => {}
+                                    other => panic!("unexpected renderer admission: {other:?}"),
+                                }
+                            }
+                        }
+                        assert!(renderer.asset_page_status().reserved_bytes <= gpu_budget);
+                    }
+                    let pixels = image_at(&mut renderer, &document, &target, vp);
+                    assert!(
+                        pixels
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|pixel| pixel != &picture[..4])
+                    );
+                }
+                assert_eq!(hits + samples.len(), requests);
+                if warm {
+                    assert!(hits > cold_hits);
+                } else {
+                    cold_hits = hits;
+                    assert!(expected_plan.windows(2).any(|pair| pair[0] != pair[1]));
+                }
+                samples.sort_by(f64::total_cmp);
+                let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+                let phase = if warm { "warm" } else { "cold" };
+                println!(
+                    "{pages},{file_bytes},{metadata_hash},{trial},{phase},{first_visible:.3},{hits},{requests},{:.2},{},{io_bytes},{:.4},{:.4},{:.4},{:.4}",
+                    100. * hits as f64 / requests as f64,
+                    samples.len(),
+                    percentile(50),
+                    percentile(95),
+                    percentile(99),
+                    percentile(100),
+                );
+            }
+        }
+    }
+    assert!(pollster::block_on(device.pop_error_scope()).is_none());
+}

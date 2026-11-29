@@ -301,3 +301,6 @@ mod queue_tests {
         assert_eq!(dequeue(&mut queue).ticket, detail);
     }
 }
+
+#[cfg(test)]
+mod g08_disk_gpu;

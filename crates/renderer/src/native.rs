@@ -100,6 +100,10 @@ pub trait SurfaceBackend: Send {
     }
 
     /// Logical bytes reserved by this backend's asset page pool.
+    fn asset_references(&self) -> Vec<threex_core::AssetRef> {
+        Vec::new()
+    }
+
     fn asset_page_bytes(&self) -> u64 {
         0
     }
@@ -181,6 +185,7 @@ struct Targets {
 struct RetiredAssets {
     bytes: u64,
     complete: Box<dyn Fn() -> bool + Send>,
+    references: Vec<threex_core::AssetRef>,
 }
 
 impl AssetMemoryStatus {
@@ -216,7 +221,11 @@ impl Targets {
         if bytes > 0
             && let Some(complete) = target.backend.asset_retirement()
         {
-            self.retiring.push(RetiredAssets { bytes, complete });
+            self.retiring.push(RetiredAssets {
+                bytes,
+                complete,
+                references: target.backend.asset_references(),
+            });
         }
     }
 
@@ -383,6 +392,23 @@ impl NativeSurfaces {
                     .then(|| target.backend.geometry_prefetch_budget(base))
             })
             .unwrap_or(base)
+    }
+
+    /// References held by active surfaces and by GPU submissions awaiting retirement.
+    pub fn retained_asset_revisions(&self) -> Result<Vec<threex_core::AssetRef>, SurfaceFailure> {
+        let mut targets = self.0.lock().map_err(|_| SurfaceFailure::Poisoned)?;
+        targets.retiring.retain(|entry| !(entry.complete)());
+        Ok(targets
+            .entries
+            .values()
+            .flat_map(|target| target.backend.asset_references())
+            .chain(
+                targets
+                    .retiring
+                    .iter()
+                    .flat_map(|entry| entry.references.iter().copied()),
+            )
+            .collect())
     }
 
     pub fn size(&self, handle: SurfaceHandle) -> Result<(u32, u32), SurfaceFailure> {
@@ -796,6 +822,10 @@ impl SurfaceBackend for WgpuSurface {
     fn asset_retirement(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
         Some(submitted_asset_work(&self.renderer, self.lost.clone()))
     }
+    fn asset_references(&self) -> Vec<threex_core::AssetRef> {
+        self.renderer.asset_manifests.keys().copied().collect()
+    }
+
     fn asset_registration_bytes(&self) -> u64 {
         self.renderer
             .asset_manifests

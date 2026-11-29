@@ -506,6 +506,56 @@ pub fn encode_page(source: &SimplifiedClusters, node: u32) -> Result<(u32, Vec<u
     Ok((count, bytes))
 }
 
+/// Encode metadata for separately prepared raw pages in parent-first order.
+pub fn encode_page_manifest(
+    id: AssetId,
+    revision: u64,
+    tree: &LodHierarchy,
+    descriptors: &[PageDescriptor],
+) -> Result<(AssetRef, Vec<u8>), Error> {
+    let nodes = tree.nodes();
+    if nodes.len() > MAX_NODES || nodes.len() != descriptors.len() {
+        return Err(Error::Limit);
+    }
+    let mut parents = vec![u32::MAX; nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
+        if node.page as usize != index {
+            return Err(Error::Format);
+        }
+        for &child in &node.children {
+            parents[child] = index as u32;
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.extend(MAGIC);
+    bytes.extend(id.bytes());
+    bytes.extend(revision.to_le_bytes());
+    for x in nodes[0].bounds {
+        bytes.extend(x.to_le_bytes());
+    }
+    bytes.extend([0; 8]);
+    bytes.extend((nodes.len() as u32).to_le_bytes());
+    bytes.extend([0; 4]);
+    let mut end = (HEADER_BYTES + nodes.len() * NODE_BYTES) as u64;
+    for ((node, page), parent) in nodes.iter().zip(descriptors).zip(parents) {
+        bytes.extend(end.to_le_bytes());
+        end = end.checked_add(page.length).ok_or(Error::Limit)?;
+        bytes.extend(page.length.to_le_bytes());
+        bytes.extend(page.vertices.to_le_bytes());
+        bytes.extend(page.indices.to_le_bytes());
+        bytes.extend(node.error.to_le_bytes());
+        bytes.extend(page.hash);
+        for x in node.bounds {
+            bytes.extend(x.to_le_bytes());
+        }
+        bytes.extend(parent.to_le_bytes());
+    }
+    bytes[56..64].copy_from_slice(&end.to_le_bytes());
+    let reference = AssetRef::new(id, revision, page_hash(&bytes)).ok_or(Error::Format)?;
+    HierarchyManifest::decode(&bytes, reference)?;
+    Ok((reference, bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

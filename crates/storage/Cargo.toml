@@ -3,6 +3,7 @@ name = "threex-storage"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
+sha2 = "0.10.9"
 threex-core = { path = "../core" }
 threex-renderer = { path = "../renderer" }
 [features]
@@ -11,6 +12,7 @@ group = []
 protocol_group = []
 worker_prefix = []
 bare_prefix = []
+batch-crash-smoke = []
 
 [dev-dependencies]
 wgpu.workspace = true

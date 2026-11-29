@@ -92,6 +92,32 @@ pub(crate) fn has_commands(bytes: &[u8]) -> bool {
         .any(|c| matches!(u32::from_le_bytes(c[..4].try_into().unwrap()), 4 | 5))
 }
 
+impl Document {
+    /// Revisions reachable from current objects and executable Undo/Redo history.
+    pub fn retained_asset_revisions(&self) -> std::collections::BTreeSet<AssetRef> {
+        let mut result: std::collections::BTreeSet<_> = self
+            .scene()
+            .objects()
+            .filter_map(|(_, object)| object.asset)
+            .collect();
+        for edit in self.undo.iter().chain(&self.redo) {
+            for commands in [&edit.forward, &edit.inverse] {
+                if crate::checkpoint::is_texture_command(commands) {
+                    continue;
+                }
+                for record in commands.as_chunks::<64>().0 {
+                    if record[..4] == 4u32.to_le_bytes()
+                        && let Ok(Some(reference)) = decode(record)
+                    {
+                        result.insert(reference);
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

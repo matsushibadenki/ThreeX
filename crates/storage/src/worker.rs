@@ -3,6 +3,7 @@ use crate::asset_loader::{
     ASSET_LOAD_CAPACITY, AssetLoadStatus, AssetLoaderStats, Completion, DiskSource, Loader,
     PageSource, Task,
 };
+use crate::scene_picking::{PickPoll, PickTicket, ScenePicker, SubmitPickError};
 use crate::texture_mips::{NativeMipBatch, NativeMipCompletion};
 use crate::{AutosaveDocument, DocumentStore, StorageError};
 use std::{
@@ -16,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use threex_core::{DocumentError, Object};
+use threex_renderer::native::{SurfaceHandle, SurfaceOp};
 use threex_renderer::streaming::RequestBudget;
 const ROOT_METADATA_CAPACITY: usize = 8;
 const MAX_COMMAND: usize = 256 * 1024;
@@ -39,6 +41,18 @@ impl Default for WorkerConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkerAction {
     Render(threex_renderer::native::SurfaceRequest),
+    ViewCamera {
+        target: SurfaceHandle,
+        camera: [u32; 16],
+    },
+    BeginPick {
+        target: SurfaceHandle,
+        ray: [u32; 6],
+    },
+    PollPick {
+        target: SurfaceHandle,
+        token: u64,
+    },
     Commit {
         expected_revision: u64,
         commands: Vec<u8>,
@@ -50,6 +64,8 @@ pub enum WorkerAction {
         expected_revision: u64,
     },
     Protocol(crate::ProtocolRequest),
+    ActivateAssetRevision(Box<crate::AssetRevisionRequest>),
+    CollectAssetRevisions,
     InspectSession {
         session_id: threex_core::SessionId,
     },
@@ -210,6 +226,16 @@ pub struct WorkerState {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkerOutcome {
+    CollectedAssets {
+        report: crate::asset_gc::AssetGcReport,
+        state: WorkerState,
+    },
+    Picking {
+        token: u64,
+        status: PickPoll,
+        asset: Option<(threex_core::AssetRef, Option<std::path::PathBuf>)>,
+        state: WorkerState,
+    },
     AssetLoad {
         status: AssetLoadStatus,
         ticket: Option<threex_renderer::resource_handles::ResourceHandle>,
@@ -436,6 +462,7 @@ impl JournalWorker {
                     texture_root,
                     mip_batches: 0,
                     mip_waiters: BTreeMap::new(),
+                    picks: BTreeMap::new(),
                     load_tickets: threex_renderer::resource_handles::ResourcePool::new(
                         ASSET_LOAD_CAPACITY,
                     ),
@@ -562,7 +589,15 @@ struct StreamBatchKey {
     budget: threex_renderer::streaming::RequestBudget,
     stamp: threex_core::SceneStamp,
 }
+struct ViewPicking {
+    target: SurfaceHandle,
+    picker: ScenePicker,
+    active: Option<(u64, PickTicket)>,
+    camera: Option<[u32; 16]>,
+}
+
 struct Service {
+    picks: BTreeMap<u64, ViewPicking>,
     loader: Loader,
     load_tickets: threex_renderer::resource_handles::ResourcePool<()>,
     loads: BTreeMap<threex_renderer::resource_handles::ResourceHandle, LoadJob>,
@@ -591,6 +626,107 @@ struct Service {
     config: WorkerConfig,
 }
 impl Service {
+    fn update_pick_view(&mut self, target: SurfaceHandle, camera: Option<[u32; 16]>) {
+        if let Some(view) = self.picks.get_mut(&target.id)
+            && view.target == target
+            && (camera.is_none() || view.camera != camera)
+        {
+            view.camera = camera;
+            view.picker.invalidate();
+        }
+    }
+
+    fn begin_pick(
+        &mut self,
+        target: SurfaceHandle,
+        token: u64,
+        ray: [u32; 6],
+    ) -> Result<WorkerOutcome, StorageError> {
+        if self.surfaces.size(target).is_err() {
+            return Ok(self.pick_reply(token, PickPoll::Stale));
+        }
+        self.picks
+            .retain(|_, view| self.surfaces.size(view.target).is_ok());
+        use std::collections::btree_map::Entry;
+        let view = match self.picks.entry(target.id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(ViewPicking {
+                target,
+                picker: ScenePicker::new()?,
+                active: None,
+                camera: None,
+            }),
+        };
+        for ((path, _), manifest) in &self.root_metadata {
+            view.picker.register_shared(manifest.clone(), path.clone());
+        }
+        let [x, y, z, dx, dy, dz] = ray.map(f32::from_bits);
+        let ticket = view.picker.submit(
+            self.owner.document().scene(),
+            [x, y, z],
+            [dx, dy, dz],
+            4096,
+            Default::default(),
+        );
+        match ticket {
+            Ok(ticket) => {
+                view.active = Some((token, ticket));
+                Ok(self.pick_reply(token, PickPoll::Pending))
+            }
+            Err(SubmitPickError::Busy) => Err(StorageError::Busy),
+            Err(SubmitPickError::InvalidRay(_)) => Err(StorageError::Edit(
+                DocumentError::InvalidCommand("invalid pick ray".into()),
+            )),
+            Err(SubmitPickError::Stopped) => Ok(self.pick_reply(token, PickPoll::Stopped)),
+        }
+    }
+
+    fn pick_reply(&self, token: u64, status: PickPoll) -> WorkerOutcome {
+        let asset = match &status {
+            PickPoll::Ready(crate::scene_picking::ScenePickResult::Exact(Some((entity, _)))) => {
+                self.owner
+                    .document()
+                    .scene()
+                    .object(*entity)
+                    .and_then(|object| object.asset)
+                    .map(|reference| {
+                        let source = self
+                            .root_metadata
+                            .keys()
+                            .find(|(_, asset)| *asset == reference)
+                            .map(|(path, _)| path.clone());
+                        (reference, source)
+                    })
+            }
+            _ => None,
+        };
+        WorkerOutcome::Picking {
+            token,
+            status,
+            asset,
+            state: self.state(),
+        }
+    }
+
+    fn poll_pick(&mut self, target: SurfaceHandle, token: u64) -> WorkerOutcome {
+        let status = if self.surfaces.size(target).is_err() {
+            PickPoll::Stale
+        } else if let Some(view) = self.picks.get_mut(&target.id)
+            && view.target == target
+            && let Some((active, ticket)) = &view.active
+            && *active == token
+        {
+            let status = view.picker.poll(self.owner.document().scene(), ticket);
+            if status != PickPoll::Pending {
+                view.active = None;
+            }
+            status
+        } else {
+            PickPoll::Stale
+        };
+        self.pick_reply(token, status)
+    }
+
     fn render(
         &mut self,
         request: &threex_renderer::native::SurfaceRequest,
@@ -1186,11 +1322,16 @@ impl Service {
             self.surfaces.scene_changed();
         }
         self.highest = self.highest.max(message.request.id);
-        self.order.push_back(message.request.id);
-        self.cache
-            .insert(message.request.id, (message.request.action, result.clone()));
-        while self.order.len() > self.config.result_capacity {
-            self.cache.remove(&self.order.pop_front().unwrap());
+        if !matches!(
+            message.request.action,
+            WorkerAction::BeginPick { .. } | WorkerAction::PollPick { .. }
+        ) {
+            self.order.push_back(message.request.id);
+            self.cache
+                .insert(message.request.id, (message.request.action, result.clone()));
+            while self.order.len() > self.config.result_capacity {
+                self.cache.remove(&self.order.pop_front().unwrap());
+            }
         }
         let _ = message.reply.send(WorkerReply {
             id: message.request.id,
@@ -1284,16 +1425,74 @@ impl Service {
                 continue;
             }
             let result = match &message.request.action {
-                WorkerAction::Render(request) => Ok(WorkerOutcome::Rendered {
-                    result: self.render(request),
-                    state: self.state(),
-                }),
+                WorkerAction::ViewCamera { target, camera } => {
+                    self.update_pick_view(*target, Some(*camera));
+                    Ok(WorkerOutcome::State(self.state()))
+                }
+                WorkerAction::BeginPick { target, ray } => {
+                    self.begin_pick(*target, message.request.id, *ray)
+                }
+                WorkerAction::PollPick { target, token } => Ok(self.poll_pick(*target, *token)),
+                WorkerAction::Render(request) => {
+                    match request.op {
+                        SurfaceOp::Draw { camera }
+                        | SurfaceOp::DrawWithQuality {
+                            camera,
+                            quality: threex_renderer::native::InteractionQuality::Interactive,
+                        } => self.update_pick_view(request.handle, Some(camera)),
+                        SurfaceOp::Resize { .. } | SurfaceOp::Suspend => {
+                            self.update_pick_view(request.handle, None)
+                        }
+                        _ => {}
+                    }
+                    if matches!(request.op, SurfaceOp::Detach)
+                        && self
+                            .picks
+                            .get(&request.handle.id)
+                            .is_some_and(|view| view.target == request.handle)
+                    {
+                        self.picks.remove(&request.handle.id);
+                    }
+                    Ok(WorkerOutcome::Rendered {
+                        result: self.render(request),
+                        state: self.state(),
+                    })
+                }
                 WorkerAction::InspectSession { session_id } => Ok(WorkerOutcome::Session {
                     session_id: *session_id,
                     sequence: self.owner.document().session_sequence(*session_id),
                     status: self.owner.document().session_status(*session_id),
                     state: self.state(),
                 }),
+                WorkerAction::CollectAssetRevisions => {
+                    let referenced = self
+                        .surfaces
+                        .retained_asset_revisions()
+                        .map_err(|_| StorageError::AssetRevisionUnavailable);
+                    referenced
+                        .and_then(|mut referenced| {
+                            referenced.extend(self.loads.values().map(|job| job.guard.reference()));
+                            referenced
+                                .extend(self.asset_guards.values().map(|guard| guard.reference()));
+                            self.owner.collect_asset_revisions(referenced)
+                        })
+                        .map(|report| WorkerOutcome::CollectedAssets {
+                            report,
+                            state: self.state(),
+                        })
+                }
+                WorkerAction::ActivateAssetRevision(request) => {
+                    let generation = self.owner.document().request_generation();
+                    let result = self.owner.request_asset_revision(request);
+                    if self.owner.document().request_generation() != generation {
+                        self.sync_groups += 1;
+                    }
+                    result.map(|receipt| WorkerOutcome::Protocol {
+                        revision: receipt.revision,
+                        replayed: receipt.replayed,
+                        state: self.state(),
+                    })
+                }
                 WorkerAction::Protocol(request) => {
                     let generation = self.owner.document().request_generation();
                     let result = self.owner.request(request);
