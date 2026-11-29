@@ -370,6 +370,40 @@ fn hardware_disk_queue_preserves_parent_lod() {
 #[test]
 #[ignore = "G08-D requires a hardware GPU adapter"]
 fn hardware_ssd_camera_cold_warm() {
+    run_ssd_camera("default", Arc::new(DiskSource));
+}
+
+#[cfg(target_os = "macos")]
+struct UncachedDisk;
+
+#[cfg(target_os = "macos")]
+impl PageSource for UncachedDisk {
+    fn read(&self, path: &Path, reference: AssetRef, level: u32) -> Loaded {
+        self.read_known(path, reference, level, None)
+    }
+
+    fn read_known(
+        &self,
+        path: &Path,
+        reference: AssetRef,
+        level: u32,
+        known: Option<&AssetManifest>,
+    ) -> Loaded {
+        // These loader threads are dedicated to this source.
+        crate::asset_pages::cache_probe::BYPASS.set(true);
+        DiskSource.read_known(path, reference, level, known)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "G08-D requires macOS and an accessible hardware GPU adapter"]
+fn hardware_ssd_camera_os_cache_policy() {
+    run_ssd_camera("default", Arc::new(DiskSource));
+    run_ssd_camera("no_cache", Arc::new(UncachedDisk));
+}
+
+fn run_ssd_camera(cache_policy: &str, source: Arc<dyn PageSource>) {
     use std::time::Instant;
     use threex_renderer::streaming::{self, RequestBudget, StreamingView};
 
@@ -409,13 +443,13 @@ fn hardware_ssd_camera_cold_warm() {
         view_formats: &[],
     });
     let (completion_tx, completion_rx) = mpsc::sync_channel(ASSET_LOAD_CAPACITY as usize);
-    let loader = Loader::new(completion_tx, Arc::new(DiskSource)).unwrap();
+    let loader = Loader::new(completion_tx, source).unwrap();
     println!(
         "adapter={adapter_info:?} target=64x64 gpu_pages={GPU_PAGES} poses={}",
         PATH.len()
     );
     println!(
-        "pages,file_bytes,manifest_sha256,trial,phase,first_visible_ms,hits,requests,hit_pct,io_count,io_bytes,io_p50_ms,io_p95_ms,io_p99_ms,io_max_ms"
+        "cache_policy,pages,file_bytes,manifest_sha256,trial,phase,first_visible_ms,hits,requests,hit_pct,io_count,io_bytes,io_p50_ms,io_p95_ms,io_p99_ms,io_max_ms,evicted_pages,evicted_page_reloads,repeat_detail_reads"
     );
     for pages in SIZES {
         let path = temp.0.join(format!("g08-d-{pages}.threex"));
@@ -462,7 +496,15 @@ fn hardware_ssd_camera_cold_warm() {
             let mut manifest: Option<Arc<AssetManifest>> = None;
             let mut expected_plan = Vec::new();
             let mut cold_hits = 0;
-            for warm in [false, true] {
+            let mut resident_details = std::collections::HashSet::new();
+            let mut root_pixels = Vec::new();
+            for phase in ["cold", "warm", "warm_evict"] {
+                let warm = phase != "cold";
+                let mut evicted = std::collections::HashSet::new();
+                let mut read_details = std::collections::HashSet::new();
+                let mut evicted_pages = 0;
+                let mut evicted_reloads = 0;
+                let mut repeat_detail_reads = 0;
                 let mut samples = Vec::new();
                 let mut io_bytes = 0;
                 let mut hits = 0;
@@ -506,6 +548,9 @@ fn hardware_ssd_camera_cold_warm() {
                         .iter()
                         .any(|pixel| pixel != &picture[..4])
                 );
+                if !warm {
+                    root_pixels = picture.clone();
+                }
                 let known = manifest.as_ref().unwrap();
                 let hashes: std::collections::HashSet<_> = (0..pages as u32)
                     .map(|level| known.page(level).unwrap().hash)
@@ -518,6 +563,22 @@ fn hardware_ssd_camera_cold_warm() {
                     .collect::<String>();
                 for (pose, (x, zoom)) in PATH.into_iter().enumerate() {
                     let vp = camera(x, zoom);
+                    if phase == "warm_evict" && [2, 5, 8].contains(&pose) {
+                        evicted_pages += resident_details.len();
+                        evicted.extend(resident_details.drain());
+                        renderer.evict_asset_detail(reference);
+                        let status = renderer.asset_page_status();
+                        assert_eq!(status.resident_pages, 1);
+                        assert_eq!(
+                            image_at(
+                                &mut renderer,
+                                &document,
+                                &target,
+                                camera(PATH[0].0, PATH[0].1)
+                            ),
+                            root_pixels
+                        );
+                    }
                     // Keep the same streaming budget at each camera pose.
                     let plan = streaming::plan(
                         known,
@@ -547,6 +608,8 @@ fn hardware_ssd_camera_cold_warm() {
                                 // Native disk loading can precede final GPU admission.
                                 let (loaded, ms) = load(level, Some(known.clone()));
                                 samples.push(ms);
+                                repeat_detail_reads += usize::from(!read_details.insert(level));
+                                evicted_reloads += usize::from(evicted.remove(&level));
                                 io_bytes += known.page(level).unwrap().length;
                                 let page = loaded.page.unwrap();
                                 match admission {
@@ -554,6 +617,7 @@ fn hardware_ssd_camera_cold_warm() {
                                         renderer
                                             .complete_asset_page(&document, request, Ok(page))
                                             .unwrap();
+                                        resident_details.insert(level);
                                     }
                                     Err(PageFailure::Capacity) => {}
                                     other => panic!("unexpected renderer admission: {other:?}"),
@@ -572,17 +636,19 @@ fn hardware_ssd_camera_cold_warm() {
                     );
                 }
                 assert_eq!(hits + samples.len(), requests);
-                if warm {
+                if phase == "warm" {
                     assert!(hits > cold_hits);
+                } else if phase == "warm_evict" {
+                    assert!(evicted_pages > 0 && evicted_reloads > 0);
+                    assert!(repeat_detail_reads > 0);
                 } else {
                     cold_hits = hits;
                     assert!(expected_plan.windows(2).any(|pair| pair[0] != pair[1]));
                 }
                 samples.sort_by(f64::total_cmp);
                 let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
-                let phase = if warm { "warm" } else { "cold" };
                 println!(
-                    "{pages},{file_bytes},{metadata_hash},{trial},{phase},{first_visible:.3},{hits},{requests},{:.2},{},{io_bytes},{:.4},{:.4},{:.4},{:.4}",
+                    "{cache_policy},{pages},{file_bytes},{metadata_hash},{trial},{phase},{first_visible:.3},{hits},{requests},{:.2},{},{io_bytes},{:.4},{:.4},{:.4},{:.4},{evicted_pages},{evicted_reloads},{repeat_detail_reads}",
                     100. * hits as f64 / requests as f64,
                     samples.len(),
                     percentile(50),
@@ -592,6 +658,165 @@ fn hardware_ssd_camera_cold_warm() {
                 );
             }
         }
+    }
+    assert!(pollster::block_on(device.pop_error_scope()).is_none());
+}
+
+#[test]
+#[ignore = "G08-E requires an accessible hardware GPU adapter"]
+fn hardware_logical_scene_metadata_window() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::time::Instant;
+
+    const TILES: u64 = 64;
+    const SHARED_COPIES_PER_TILE: u64 = 20_000;
+    const SHARED_LOGICAL_TRIANGLES: u64 = 250_000;
+    const UNIQUE_LOGICAL_TRIANGLES_PER_TILE: u64 = 5_000_000_000;
+    const RECORD_BYTES: u64 = 56;
+    const PATH: [u64; 9] = [0, 1, 7, 16, 32, 63, 32, 7, 0];
+
+    let temp = crate::tests::Temp::new();
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let adapter_info = adapter.get_info();
+    assert_ne!(adapter_info.device_type, wgpu::DeviceType::Cpu);
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("G08-E"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    println!("adapter={adapter_info:?} poses={}", PATH.len());
+    println!(
+        "mode,logical_triangles,catalog_bytes,asset_files,asset_file_bytes,metadata_total_bytes,metadata_peak_bytes,metadata_read_bytes,catalog_read_bytes,root_read_bytes,gpu_resident_bytes,route_ms"
+    );
+    for shared in [true, false] {
+        let mode = if shared { "shared" } else { "unique" };
+        let asset_path = |tile| temp.0.join(format!("{mode}-{tile}.threex"));
+        let catalog_path = temp.0.join(format!("{mode}.catalog"));
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&catalog_path).unwrap());
+        let mut metadata_total = 0;
+        let mut asset_file_bytes = 0;
+        let asset_files = if shared { 1 } else { TILES };
+        let mut hashes = std::collections::HashSet::new();
+        for tile in 0..asset_files {
+            let mut source = fixture(PAGES);
+            let scale = 1. - tile as f32 / 256.;
+            for vertex in &mut source.vertices {
+                vertex[0] *= scale;
+            }
+            let path = asset_path(tile);
+            let reference = write_hierarchy_asset(
+                &path,
+                AssetId::from_bytes((tile as u128 + 1).to_le_bytes()).unwrap(),
+                1,
+                &source,
+                1 << 20,
+            )
+            .unwrap();
+            let reader = crate::asset_pages::AssetReader::open(&path, reference).unwrap();
+            assert!(hashes.insert(reader.manifest().page(0).unwrap().hash));
+            metadata_total += reader.manifest().decoded_bytes();
+            asset_file_bytes += std::fs::metadata(path).unwrap().len();
+            writer.write_all(&reference.id().bytes()).unwrap();
+            writer
+                .write_all(&reference.revision().to_le_bytes())
+                .unwrap();
+            writer.write_all(&reference.hash()).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        let mut catalog = std::fs::File::open(catalog_path).unwrap();
+        let catalog_bytes = catalog.metadata().unwrap().len();
+        assert_eq!(catalog_bytes, asset_files * RECORD_BYTES);
+        let logical_triangles = TILES
+            * if shared {
+                SHARED_COPIES_PER_TILE * SHARED_LOGICAL_TRIANGLES
+            } else {
+                UNIQUE_LOGICAL_TRIANGLES_PER_TILE
+            };
+        assert_eq!(logical_triangles, 320_000_000_000);
+
+        let mut renderer = Renderer::new(device.clone(), queue.clone(), format);
+        renderer.set_asset_page_budget(12_288, 1);
+        let mut current = None;
+        let mut metadata_peak = 0;
+        let mut metadata_read = 0;
+        let mut catalog_read = 0;
+        let mut root_read = 0;
+        let start = Instant::now();
+        read_meter::BYTES.set((0, 0));
+        for (pose, tile) in PATH.into_iter().enumerate() {
+            let entry = if shared { 0 } else { tile };
+            if current.as_ref().is_none_or(|(old, _)| *old != entry) {
+                renderer.clear_assets();
+                catalog.seek(SeekFrom::Start(entry * RECORD_BYTES)).unwrap();
+                let mut record = [0; RECORD_BYTES as usize];
+                catalog.read_exact(&mut record).unwrap();
+                catalog_read += RECORD_BYTES;
+                let reference = AssetRef::new(
+                    AssetId::from_bytes(record[..16].try_into().unwrap()).unwrap(),
+                    u64::from_le_bytes(record[16..24].try_into().unwrap()),
+                    record[24..].try_into().unwrap(),
+                )
+                .unwrap();
+                let mut reader =
+                    crate::asset_pages::AssetReader::open(asset_path(entry), reference).unwrap();
+                let manifest = reader.manifest().clone();
+                metadata_peak = metadata_peak.max(manifest.decoded_bytes());
+                metadata_read += manifest.page(0).unwrap().offset;
+                root_read += manifest.page(0).unwrap().length;
+                let page = reader.read_gpu_page(0).unwrap();
+                let doc = document(reference);
+                let PageAdmission::Load(request) =
+                    renderer.request_asset_page(&doc, 1, manifest, 0).unwrap()
+                else {
+                    panic!("root must miss after changing active asset")
+                };
+                renderer
+                    .complete_asset_page(&doc, request, Ok(page))
+                    .unwrap();
+                current = Some((entry, doc));
+            }
+            let doc = &current.as_ref().unwrap().1;
+            let pixels = image_at(
+                &mut renderer,
+                doc,
+                &target,
+                camera((pose as f32 - 4.) * 0.04, 0.75),
+            );
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel != &pixels[..4])
+            );
+            assert_eq!(renderer.asset_page_status().resident_pages, 1);
+        }
+        let route_ms = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(read_meter::BYTES.get(), (metadata_read, root_read));
+        assert_eq!(
+            catalog_read,
+            RECORD_BYTES * if shared { 1 } else { PATH.len() as u64 }
+        );
+        assert_eq!(metadata_total, metadata_peak * asset_files);
+        let resident = renderer.asset_page_status().resident_bytes;
+        assert_eq!(resident, 12_288);
+        println!(
+            "{mode},{logical_triangles},{catalog_bytes},{asset_files},{asset_file_bytes},{metadata_total},{metadata_peak},{metadata_read},{catalog_read},{root_read},{resident},{route_ms:.3}"
+        );
     }
     assert!(pollster::block_on(device.pop_error_scope()).is_none());
 }

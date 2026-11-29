@@ -110,3 +110,78 @@ Apple M4／Metal、32 GiB、macOS 27.2.1、releaseの結果。初回表示は3�
 The benchmark replays nine fixed poses on three on-disk datasets, with three paired runs per size. Cold starts with an empty renderer page pool. Warm retains the pages and manifest from the cold pass. Reported I/O includes the native queue and page validation. OS file caching is uncontrolled.
 
 该基准对三种磁盘数据集重放九个固定相机姿态，每种规模执行三次冷暖配对测试。冷启动清空渲染器页池，暖启动保留前一轮的页与清单。I/O 延迟包含原生队列和页面校验，操作系统文件缓存未受控制。
+
+### 詳細ページ退避 / Detail-page eviction / 细节页淘汰
+
+同じコマンドで、通常のウォーム走行に続けて `warm_evict` を実行する。3・6・9番目の姿勢の要求前にRendererの詳細ページを退避し、GPUにルート1ページだけが残ることを確認する。各退避直後に開始姿勢を別途描画し、コールド走行で取得した親LOD画像と全ピクセルを比較してからカメラ経路に戻る。この確認用の描画はI/Oレイテンシと初回表示時間に含めない。
+
+CSVの `evicted_pages` は退避したページ数の累計、`evicted_page_reloads` は退避後の最初のI/Oの件数、`repeat_detail_reads` は同一走行で同じ詳細ページを2回目以降に読んだ件数。容量超過でアップロードできなかったページの繰り返し読み込みも最後の指標に含む。退避の時点は試験側が固定し、OSのファイルキャッシュは制御しない。
+
+Apple M4／Metalのrelease計測では、3規模・各3試行で次の件数を観測した。
+
+| 指標 | 通常のウォーム | 詳細退避あり |
+| --- | ---: | ---: |
+| GPUページヒット率 | 31.49% | 21.11% |
+| ネイティブI/O | 198件 | 228件 |
+| geometry読み込み | 2,433,024 B | 2,801,664 B |
+| 退避後の最初の再読み込み | 0件 | 33件 |
+| 走行内の繰り返し読み込み | 147件 | 166件 |
+
+全27回の退避で親LOD画像が一致した。[退避試験のCSV](benchmarks/g08-d-camera-eviction.csv)
+
+The pressure pass explicitly evicts detail pages before poses 3, 6, and 9. It checks exact parent-LOD pixels and records eviction, reload, and repeated-read counts separately.
+
+压力测试在第 3、6、9 个姿态前主动淘汰细节页，逐像素验证父级 LOD，并分别记录淘汰、重新读取及重复读取次数。
+
+### macOSのファイルキャッシュ設定 / macOS file cache policy / macOS 文件缓存策略
+
+```sh
+cargo test --offline --release -p threex-storage --lib hardware_ssd_camera_os_cache_policy -- --ignored --nocapture
+```
+
+通常のファイル読み込みと、試験用ファイルの各読み取りハンドルに `F_NOCACHE` を設定する場合を比較する。試験専用のローダースレッドから、製品と同じキュー・ディスクソース・デコーダー・Rendererを通す。ルートと詳細の両方に設定を適用し、設定に失敗した場合は読み込みエラーとして試験を失敗させる。[Appleのfcntlマニュアル](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html)
+
+各条件で同じデータを一時ファイルに生成し、通常設定、`F_NOCACHE` の順で実行する。両条件でGPU側はコールド・ウォーム・詳細退避の3走行。OSの全体キャッシュは消去せず、SSDコントローラのキャッシュや物理I/O回数は計測しない。`F_NOCACHE` の結果は、このファイルアクセス設定でのアプリ側I/O時間として扱う。
+
+Apple M4／Metalのrelease計測は各組み合わせ3試行。下表はGPUウォーム走行のI/O分位数について、3試行の中央値を通常 → `F_NOCACHE` の順で示す。
+
+| ページ数 | I/O p50 (ms) | I/O p95 (ms) |
+| ---: | ---: | ---: |
+| 127 | 0.0906 → 0.0944 | 0.1007 → 0.1038 |
+| 1,023 | 0.0909 → 0.0895 | 0.1103 → 0.0926 |
+| 4,095 | 0.0923 → 0.0942 | 0.1002 → 0.1109 |
+
+ファイルキャッシュ設定の違いでI/Oレイテンシが一貫して増減する傾向は得られなかった。同じ規模・GPUキャッシュ条件の組では、アセットのハッシュ、読み込み件数とバイト数、GPUヒット数、退避後の再読み込み件数が一致した。全54走行の分位数と初回表示時間を保存した。[試行別CSV](benchmarks/g08-d-os-cache.csv)
+
+The comparison sets `F_NOCACHE` on every geometry read descriptor in the second run. It measures native loader response time under two macOS cache policies, keeping the same renderer workloads.
+
+第二轮对每个几何文件读取描述符设置 `F_NOCACHE`。两种 macOS 缓存策略使用相同的渲染负载，并比较原生加载器响应延迟。
+
+## G08-E 論理シーンのメタデータ / Logical scene metadata / 逻辑场景元数据
+
+```sh
+cargo test --offline --release -p threex-storage --lib hardware_logical_scene_metadata_window -- --ignored --nocapture
+```
+
+どちらも論理上3,200億三角形とし、64タイルを用意する。共有ケースは1アセットを各タイルに20,000回反復し、1インスタンスあたり25万三角形と宣言する。固有ケースは各タイルに異なるアセットを1つ割り当て、各50億三角形と宣言する。宣言値は規模のモデルであり、実ファイルは1アセットにつき31ページの合成LOD。固有ケースではルートのgeometryハッシュが64種類あることを確認する。
+
+9姿勢の経路で、現在のタイルのアセット参照だけを固定長ディスクカタログから取得する。共有ケースはルートを使い続け、固有ケースはタイルが変わるたびに前の登録を解放する。各姿勢で1つのルートmeshを代表描画し、64×64のMetal出力を読み戻して背景以外のピクセルを確認する。論理上のインスタンスは展開しない。
+
+計測するメタデータは `AssetManifest::decoded_bytes()` のアセット単位の集計とアプリがファイルから読み込んだバイト数。GPUはページプールの論理常駐量を記録する。このカタログはベンチマーク専用で、製品のインスタンス空間階層、プロセス全体のメモリ、3,200億三角形の実データは評価範囲外。
+
+Apple M4／Metal、release、各1走行。
+
+| 指標 | 共有アセット反復 | 固有アセット |
+| --- | ---: | ---: |
+| アセットファイル数 | 1 | 64 |
+| デコード済みメタデータの全件相当 | 3,984 B | 254,976 B |
+| デコード済みメタデータのピーク | 3,984 B | 3,984 B |
+| ディスクから読み込んだ階層メタデータ | 2,800 B | 25,200 B |
+| ルートgeometry読み込み | 12,288 B | 110,592 B |
+| GPUページプール常駐 | 12,288 B | 12,288 B |
+
+両ケースの全姿勢で背景以外のピクセルを確認した。カタログ検索は固定経路のタイル番号を直接参照し、読み込みは試験スレッドで同期実行する。
+
+Both variants declare 320 billion logical triangles. The benchmark loads one selected asset manifest and renders one representative root mesh at a time. The unique variant uses 64 distinct on-disk assets. It measures the benchmark catalog and renderer page pool, with physical geometry tested separately.
+
+两个场景均声明 3,200 亿个逻辑三角形。每次只读取选中的资产清单并绘制一个代表性的根网格。独有场景使用 64 个不同的磁盘资产。本测试衡量基准目录和渲染器页池，实际规模的几何数据另行验证。

@@ -18,6 +18,23 @@ pub(crate) mod read_meter {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod cache_probe {
+    use std::{cell::Cell, fs::File, io, os::fd::AsRawFd};
+
+    thread_local! {
+        pub(crate) static BYPASS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn configure(file: &File) -> io::Result<()> {
+        // SAFETY: File owns a live descriptor and F_NOCACHE takes an int.
+        if BYPASS.get() && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub enum PageReadError {
     Io(std::io::Error),
@@ -59,6 +76,8 @@ impl AssetReader {
         } else {
             File::open(path)?
         };
+        #[cfg(all(test, target_os = "macos"))]
+        cache_probe::configure(&file)?;
         let mut header = [0u8; HEADER_BYTES];
         file.read_exact(&mut header)?;
         let size = AssetManifest::encoded_len(&header)?;
@@ -110,6 +129,8 @@ impl AssetReader {
             return Self::open(path, expected);
         }
         let file = File::open(path)?;
+        #[cfg(all(test, target_os = "macos"))]
+        cache_probe::configure(&file)?;
         if file.metadata()?.len() != manifest.file_len() {
             return Err(AssetPageError::Length.into());
         }
