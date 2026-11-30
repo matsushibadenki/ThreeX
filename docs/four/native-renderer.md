@@ -33,6 +33,8 @@ English: Create each viewport and panel as a standalone `WebviewWindow` with a u
 `attach_native_window_for("main", Arc<WebviewWindow>, id).await` はRustで許可したmainパネルを
 別native viewportのcontrollerにできる。controllerの指定やraw handleをIPC本文から受け付けない。
 
+Tauriの再接続ではGPU候補の準備中も既存の接続を使える。公開はイベントループ上で行い、最新の物理サイズを読み直す。準備中にウインドウが破棄された場合や別の接続が先に公開された場合は候補を破棄する。スケジューラーの受け入れ確認と候補のconfigureを済ませてから新しい世代を公開し、以前のカメラ設定を引き継ぐ。
+
 helperは `run_on_main_thread` で物理サイズを取得し、owned Arcからwgpu Surfaceを生成する。
 Arcはsurfaceの寿命中Windowを保持する。adapter/deviceの非同期準備後、backendを登録する。
 Rustの直接接続口 `attach_surface` は試験backendや既に準備したWgpuSurfaceにも利用できる。

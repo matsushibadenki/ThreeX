@@ -50,15 +50,21 @@
 - 🟢 [Done] 常駐pageの再要求抑制、互換batch統合、asset横断優先queue。
 - 🟢 [Done] PerspectiveCameraのview offsetとfilm設定互換。
 - 🟢 [Done] PerspectiveCameraの焦点距離APIと投影行列・逆行列の公開。
-- ⭕️ [Pending] compute gatherの実GPU readback・性能・閾値調整。
+- 🟢 [Done] Metalでcompute gatherの実GPU readbackと索引再利用を検証。
+- 🟢 [Done] Metalでcopy／gatherのエンコード・送信とGPU完了時間を区間数別に比較（[計測結果](gather-performance.md)）。
+- ⭕️ [Pending] 複数機種でのgather閾値校正。
 - 🟢 [Done] Release CPU scene benchmark at 100 / 1k / 10k / 100k objects, before/after CSV.
-- 🔴 [Later] GPU Scene／compute cullingと10万cube比較：巨大geometry計画G03／G04の後、G05で実装・比較。
+- 🟢 [Done] G05でGPU cullingと10万Boxの固定・動的視点比較を実施（[計測結果](gpu-culling.md)）。
 - 🟢 [Done] 粗いasset LOD・固定容量page poolのRust API：巨大geometry計画G02-A。
-- ⭕️ [Pending] G02の実GPU proxy／root／detail表示・readback。
-- 🔴 [Later] 階層LOD／streaming／indirect draws／Hi-Zは巨大geometry計画G03〜G06で段階導入。Forward+／render graph／PBR。
-- 🔴 [Later] glTF/GLB, Meshopt/KTX2, GPU animation and particles, streaming.
-- 🔴 [Later] Worker/OffscreenCanvas, native/Tauri 2 docking and floating panels.
-- ⭕️ [Pending] Browser WASM/WebGPU visual verification and Apple GPU profiling.
+- 🟢 [Done] G02のproxy／root／detailをMetalで描画し、破損・容量不足時のフォールバックを実GPUで検証。
+- 🟢 [Done] 階層LOD／streaming／indirect draws／Hi-ZをG03〜G06で導入。
+- 🔴 [Later] Forward+／render graph／PBR。
+- 🟢 [Done] 静的glTF／GLBの三角形をRustで読み込み、階層アセットとして生成・再読込する（[仕様](gltf-geometry.md)）。
+- 🔴 [Later] glTFのマテリアル・テクスチャ・アニメーション、Meshopt／KTX2、GPUアニメーションとパーティクル。
+- 🟢 [Done] Chromeの専用Workerへ転送したOffscreenCanvasでWebGPU描画と回転を確認。
+- 🟢 [Done] Tauri 2のDocumentインスペクターを独立したWebviewWindowに切り離し、ワークスペースへ戻す。macOSの実Wryウインドウで再ドッキング、ネイティブの閉じる操作、未保存編集と再送重複排除の維持を確認（[接続と検証](four/tauri-ipc.md#ワークスペースパネルworkspace-panels工作区面板)）。
+- 🟢 [Done] WASMを実ビルドし、ChromeのMetal WebGPUで画面表示・回転・リサイズ・3言語を確認。
+- ⭕️ [Pending] Browserの長時間GPUプロファイル。
 
 Historical CPU results are in benchmark-before.csv / benchmark-after.csv.
 Current SoA measurements are in benchmarks/soa-_.csv and benchmarks/soa-memory-_.json.
@@ -81,11 +87,11 @@ and limitations are in soa-performance.md. GPU/power measurements remain pending
 - 🟢 [Done] custom meshの64MiB／128件budget、超過時の同kind既定mesh、解放・再利用（[mesh-budget.md](mesh-budget.md)）。
 - 🟢 [Done] G01-A：custom meshと共通poolのgeneration付きhandle・失効・pending公開（[resource-handles.md](resource-handles.md)）。
 - 🟢 [Done] G01-B：永続asset参照とDocument／workerの制御面、checkpoint／journal v7・hash v3（[assets.md](assets.md)）。
-- ⭕️ [Pending] 実asset payload／GPUを伴う復元はG02以降で検証。
+- 🟢 [Done] Document checkpointを再読込し、ディスク上の実アセットを新規RendererでMetal描画。画像一致と復元前のjob guard拒否を検証。
 - 🟢 [Done] G02-A：最小asset形式、root／detail選択、固定容量page pool、seek/readとRenderer API（[asset-pages.md](asset-pages.md)）。
 - 🟢 [Done] G02-B：native hostの有界loader dispatch・完了配送・対象別redraw（[仕様](native-asset-loader.md)）。
 - 🟢 [Done] G03-A：CPU基準のbounds／frustum判定・screen-space errorによるLOD選択（[詳細](cpu-lod.md)）。
-- 🔴 [Later] G03以降はG01／G02の回帰・容量試験を通してから順に進める。大規模GPU最適化を一括導入しない。
+- G03以降はG01／G02の回帰・容量試験を基準として段階的に導入する。
 - ⭕️ [Pending] MacBook Air実機での描画・GPU時間・長時間負荷・実メモリ測定。
 
 推奨実装順：G01 → G02 → G03 → G04 → G05 → G06 → G07。
@@ -130,7 +136,7 @@ Universal-3Dとは固定形状bank・共有geometry・差分更新の責務を�
 🟢 [Done] G02-A：fixtureによる検証付きseek/read・固定pool・粗い表示計画・Renderer API。
 🟢 [Done] G02-B：native worker／surfaceへの有界loader dispatch・完了配送・対象別redraw。
 2 thread・8 lease、staging予約8MiB、古い結果拒否・終了drainの詳細：[native-asset-loader.md](native-asset-loader.md)。
-⭕️ [Pending] 実GPU描画とreadback。実装・制限：[asset-pages.md](asset-pages.md)。
+🟢 [Done] 実GPU描画とreadbackをMetalで検証（[実装・制限](asset-pages.md)）。
 
 - 最初はテスト生成asset用の最小独自形式を使う。汎用importerや特定圧縮方式の完成を前提にしない。
 - manifestにbounds、asset revision、page参照、root LOD、誤差指標、整合性情報を持たせる。
@@ -160,17 +166,17 @@ Universal-3Dとは固定形状bank・共有geometry・差分更新の責務を�
 🟢 [Done] G03-C3：instance階層の訪問budget・保守的frontier候補化・移動蓄積による再分割（[仕様・検証](instance-spatial-budget.md)）。
 🟢 [Done] G03-C4：view全体のcluster／triangle描画budget、root予約・cut単位fallback・coverage floor診断（[仕様・検証](view-draw-budget.md)）。
 🟢 [Done] G03-C5：詳細要求／階層規模の優先枠と巡回枠、有界退避履歴、容量圧迫時のcoverage維持（[仕様・検証](cut-cache-fairness.md)）。
-🟢 [Done] G04-A：view依存streaming batch、SSE優先度・共有request budget（[仕様・検証](view-streaming.md)）。G03の実GPU gateはPending。
-🔴 [Later] 永続cache indexとクラッシュ残骸の回収。
+🟢 [Done] G04-A：view依存streaming batch、SSE優先度・共有request budget（[仕様・検証](view-streaming.md)）。
+🟢 [Done] 階層ビルダーの永続キャッシュと、起動時の不完全なインデックス・一時ファイル回収（[仕様](background-hierarchy-builder.md)）。
 
 - 🟢 [Done] G03-B1：元頂点を変更しないcluster分割と複数段coverage treeのCPU選択、容量不足／子欠落時の親維持。
 - 🟢 [Done] G03-B2a：境界vertex／edgeを固定したendpoint縮約、元surface全体への対応に基づく誤差上限、各親を元triangleから直接生成。
 - 🟢 [Done] G03-B2b1：生成した多段pageの保存・再読込、参照／hash／階層検証と宛先上書き拒否。
 - 🟢 [Done] G03-B2b2：幅優先配送で粗いcoverageを先に完成させ、部分常駐時は親を維持。page到着でもInstance／gatherを再送しない。
-- ⭕️ [Pending] 接続したv2 GPU drawの実GPU検証（Metal adapter NotFound）。
+- 🟢 [Done] v2の多段ページ描画と容量・退避時フォールバックをMetalで確認。
 - 原形のbounding volumeと簡略化誤差を保持し、画面上の誤差を基準に親／子を選ぶ。
 - 🟢 [Done] G03-A：既存のbounds／root・detailでCPU frustum判定・screen-space errorの選択を実装。hierarchy traversalはG03-Bで拡張する。
-- ⭕️ [Pending] 実GPU画像のclip境界・LOD poppingとMacBook Air性能。Metal adapter NotFoundのためCPU検証と区別する。
+- ⭕️ [Pending] 実GPU画像のclip境界・LOD poppingとMacBook Air性能。LODの画像評価と機種別性能測定は、基本描画のMetal検証と区別する。
 - 🟢 [Done] 登録asset instanceの階層node単位の不可視除外とdirty leaf祖先のみのrefit。camera変更時のmetadata走査・draw plan再構築はO(instance数)で残る。
 - 🟢 [Done] instance階層の訪問budget・再分割と、asset内clusterの階層描画（G03-C3／G03-B2b2）。
 - 各枝は親または必要な子の集合で面を覆う。子が揃う前に親を消して穴を作らない。
@@ -239,7 +245,7 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 
 ### G06：圧縮・共有・品質の自動制御
 
-🔴 [Later] 基本streamingの正しさを維持した追加最適化。
+基本streamingの正しさを維持して圧縮・共有・品質制御を導入する。
 
 - 同じassetはgeometryを共有し、Instanceは配置・必要な状態だけ保持する。materialも参照共有する。
 - 🟢 [Done] THREEXA3の可逆geometry page圧縮と上限付き展開。旧形式・破損fallbackを検証（[仕様と測定結果](hierarchy-asset-format.md)）。
@@ -286,6 +292,32 @@ budget縮小でもcoverageを維持するCPUテスト。実画像の亀裂・pop
 - 🟢 [Done] 独立したWebviewWindowに永続ジョブ一覧を表示。再起動後の進捗確認・再開・登録解除、解除後の確定済み出力の保持とメモリ予算を検証（[再現手順](out-of-core-edit.md)）。
 - 🟢 [Done] 独立したWebviewWindowのジョブ一覧から、選択中のアセットの解析とOBJ出力を登録。OBJの出力先をネイティブダイアログで選択し、再起動後に一覧から再開（[再現手順](out-of-core-edit.md)）。
 - 🟢 [Done] ビューポートの確定ピックを独立ジョブウインドウに連動。選択解除・再選択で保留中の登録を無効化し、遅れて届くピック結果と作業メモリ予算を検証（[仕様と再現手順](out-of-core-edit.md)）。
+- 🟢 [Done] アセットジョブパネルを独立したWebviewWindowに切り離してワークスペースへ戻す。macOSの実Wryでビューポート選択と実行中のジョブID・進捗を保持し、同じ解析で全256ページの完了を確認（[再現手順](out-of-core-edit.md#アセットジョブパネルのドッキング)）。
+- 🟢 [Done] パネルのドッキング状態とフローティングウインドウの位置・サイズを保存。macOSの実Wryで再起動後に同じ位置・サイズを復元し、一覧から処理済み2ページの続きで解析を再開。再ドッキング後の再起動も確認（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] フローティングウインドウの移動・リサイズ後にレイアウトをバックグラウンドで自動保存。macOSの実Wryで解析の2ページ目の書き込み中にアプリを強制終了し、位置・サイズの復元と、一覧から未確定の2〜256ページだけを処理できることを確認（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト自動保存の一時ファイルを同期した直後、最終ファイルへの置き換え前に、解析実行中のアプリを強制終了。macOSの実Wryで最後に確定した位置・サイズを復元し、一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト自動保存で最終ファイルを置き換えた直後、親ディレクトリの同期前に解析実行中のアプリを強制終了。macOSの実Wryで置き換え済みの位置・サイズを復元し、一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウトの置き換え直後・親ディレクトリ同期前の強制終了後に、テスト用の最終ファイルを以前の確定内容へ戻して置き換えの消失を再現。macOSの実Wryで以前の位置・サイズを復元し、一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウトの置き換え直後・親ディレクトリ同期前の強制終了後に、最終ファイルが失われ一時名だけが残る状態を再現。macOSの実Wryで既定のドッキング状態に戻り、一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウトの置き換え直後・親ディレクトリ同期前の強制終了後に、最終名と一時名の両方が失われる状態を再現。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、最終ファイルの名前と長さを保ったまま内容の破損を再現。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、最終ファイルのJSONがウインドウ幅の途中で切れる状態を再現。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、最終ファイル名だけが残り内容が0バイトになる状態を再現。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONのバージョン番号だけが未対応になる状態を再現。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、必須の `panels` だけが欠落する状態を再現。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、`panels` だけをオブジェクトから配列に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、`panels` だけを `null` に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、`panels` だけを文字列に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、`panels` だけを数値に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、`panels` だけを `true` または `false` に変更。macOSの実Wryで両方とも既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、対象パネルの必須項目 `floating` だけを削除。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、対象パネルの `floating` だけを文字列の `"true"` に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、対象パネルの `floating` だけを数値の `1` に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、対象パネルの `floating` だけを `null` に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、対象パネルの `floating` だけを配列 `[true]` に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、対象パネルの `floating` だけをオブジェクト `{"value": true}` に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、対象パネルの `bounds` だけを文字列に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
+- 🟢 [Done] レイアウト置き換え直後・親ディレクトリ同期前の強制終了後、有効なJSONと対応バージョンを保ち、対象パネルの `bounds` だけを数値に変更。macOSの実Wryで既定のドッキング状態に戻り、確定済み1ページ目を保持して一覧から未確定の2〜256ページだけを処理（[再現手順](four/tauri-ipc.md#パネルレイアウトの保存と復元)）。
 - 🟢 [Done] macOSの実WebviewWindowとネイティブOBJ出力先ダイアログで、ダイアログ表示中の選択解除・別アセットへの変更を検証。どちらも古い登録と出力作成を拒否し、作業メモリ予算を維持（[再現手順](out-of-core-edit.md)）。
 - 🟢 [Done] 古い選択によるOBJ登録の拒否後に、実WebviewWindowからネイティブダイアログを開き直す。新しいアセットだけを永続登録し、元の作業メモリ予算で再起動後に未確定ページから再開できることを検証（[再現手順](out-of-core-edit.md)）。
 - 🟢 [Done] 古い選択の拒否後に登録したOBJ出力を実WebviewWindowで実行中に強制終了。再起動後に同じアセット・出力先・メモリ予算で未確定ページから再開することを検証（[再現手順](out-of-core-edit.md)）。
@@ -369,9 +401,13 @@ SSD／外部ストレージ、データhash、build設定、budget、cacheのcol
 🟢 [Done] 独立Tauri WebviewWindow用に、同じ9姿勢でMetal描画とdrawableの提示時刻を計測する例を追加（[計測結果](g08-benchmark.md)）。
 🟢 [Done] 独立起動したTauriウインドウの短時間試験で、共有・固有シーン各180フレームをMetal実提示時刻で確認。両ケース30.00 fps（[計測結果](g08-benchmark.md)）。
 🟢 [Done] Metalの連続移動・停止用の計測モードを追加。固定姿勢ではDocumentを再利用し、インスタンス転送0バイトを検証する（[再現手順](g08-benchmark.md)）。
-⭕️ [Pending] 少なくとも20分の連続camera移動と停止を含む試験で、熱による速度変化・memory pressure・
-品質の過剰な往復・無制限queue増加を確認する。空きメモリに応じたbudgetの具体値はこの測定から決める。
-⭕️ [Pending] Metal adapterが利用できる環境でGPU readback／画像比較を行い、WASM／browserは別経路として検証する。
+🟢 [Done] 連続試験でmacOSの熱状態、メモリ圧力、プロセスフットプリント、適応品質の変化を提示間隔と一緒に記録する（[再現手順](g08-benchmark.md)）。
+🟢 [Done] 提示欠落の前後にウインドウ・ディスプレイの状態を取得し、連続欠落長を記録する診断を追加（[計測結果](g08-benchmark.md)）。
+🟢 [Done] G08の計測経路を単一Documentの可視タイル差分更新に切り替え、固有アセットの実GPU試験でインスタンス転送を8.8%削減（[計測結果](g08-benchmark.md)）。
+🟢 [Done] 連続提示欠落時のサーフェス再構成を追加し、制御試験で常駐ページ保持と再構成後のMetal提示を検証（[再現手順](g08-benchmark.md)）。
+🟢 [Done] 固有アセットで20分のMetal描画を完走し、提示欠落・熱・メモリ圧力・品質・I/O予算を測定（[結果](g08-benchmark.md)）。
+⭕️ [Pending] 連続試験の提示欠落を解消し、独立測定条件で30 fpsの安定と熱・品質プロファイル遷移を確認する。
+🟢 [Done] MetalのGPU readbackとChromeのWASM／WebGPU実描画を別経路で検証した。
 CPUでのbytes照合・合成datasetの成功だけでは、MacBook Airの実描画や数千億固有ポリゴン対応をDoneにしない。
 
 ### この計画の参考と3言語要約
@@ -397,14 +433,16 @@ MacBook Air实机帧时间、内存压力、持续负载和GPU正确性在完成
 - Rust core: 75 passed; storage: 87 passed; renderer: 56 passed; Tauri host: 18 passed in the current debug suite. Tauri IPC / native scheduler: 18 passed. Renderer lifecycle: 5 passed; WGSL validation: 2 passed.
 - Current native suite: 236 passed in debug; JS: 13 passed. The earlier G03-B2b3 release baseline passed 221 tests; G03-C1–C5／G04-A have not been rerun in release.
 - JS compatibility tests: 13 passed.
-- Native GPU pipeline / gather readback tests: attempted; Metal adapter NotFound. Explicitly ignored in normal tests.
-- WASM: target install failed; wasm-pack not installed. Browser path remains unverified.
+- Metal renderer opt-in suite: 20 passed, including gather readback, native drawing, culling, cluster LOD and Hi-Z.
+- WASM: compiled with the Rustup wasm32 target and wasm-bindgen 0.2.129. Chrome 158 on Apple Metal WebGPU displayed Box, subdivided Plane and Sphere, with rotation, resize and camera options verified.
 
 ## 関連プロジェクトとの協調
 
 - 🟢 [Done] Universal-3Dとの役割・データ境界・互換性の差異をcollaboration.mdに記録。
 - 🟢 [Done] Surface Lost/Outdatedへの復旧処理をWASM Runtimeに追加。
-- ⭕️ [Pending] Surface復旧経路のWASMビルドと実機確認。
+- 🟢 [Done] Surface復旧コードを含むWASMビルドとChromeの通常リサイズを検証。
+- 🟢 [Done] WebGPUのCanvasコンテキスト解除からの復帰をChrome実機で検証し、再設定後に同じシーンへ新規メッシュを追加して描画。
+- 🟢 [Done] ブラウザのデバイス喪失を検知し、`WebGPURenderer.recover()` で新規デバイスを取得。ChromeのWebGPUでデバイスを明示的に破棄し、復旧前後の描画一致、復旧後の編集反映、同時復旧と初期化中の破棄を検証。
 
 - 🟢 [Done] Universal-3D conversion and world mirror verified through the new incremental SoA path.
 
@@ -420,8 +458,9 @@ Current membership packing measurements and limitations: packing-performance.md;
 - 🟢 [Done] version付きDocument checkpoint、Undo/Redo永続化、世代復旧、障害・プロセス終了テスト（storage 30件）。
 - 🟢 [Done] 意味内容hash v1、snapshot／保存receipt／worker明示query、正規化と保存・復旧検証（four/content-hash.md）。
 - 🟢 [Done] Tauri asyncホスト接続・window/origin/session認可・3言語エラーDTO（four/tauri-ipc.md）。
-- 🔴 [Later] WorkspaceStateと評価World分離、取引的surface再接続。
-- ⭕️ [Pending] OS別native surface・ドッキング・GPU喪失の実機検証。
+- 🟢 [Done] Tauriの取引的surface再接続。候補GPUの準備後にウインドウの生存・サイズと接続世代を確認し、描画スケジューラーと同じ世代を公開する。
+- 🔴 [Later] WorkspaceStateと評価World分離。
+- ⭕️ [Pending] OS別native surface・GPU喪失、およびWindows／Linuxでのドッキングの実機検証。
 
 - ⭕️ [Pending] 保存の実電源断・容量不足・Windows／Linux durability検証。
 
@@ -479,7 +518,7 @@ Group commit仕様・計測・制約：four/group-commit-performance.md。
 
 - 🟢 [Done] native wgpu Surface backendとTauri Window接続、Lost／Outdatedの有界再試行、Device Lost／OOMの描画側隔離。
 - 🟢 [Done] native lifecycle 5テスト＋実invoke追加2テスト、Scene単一所有・GPU障害後の編集保存・restart再送重複排除。
-- ⭕️ [Pending] 実OS surface／Wry表示とDPI・GPU喪失、製品UI・ドッキング。
+- ⭕️ [Pending] 実OS surface／Wry表示とDPI・GPU喪失、製品UI全体への統合。
 仕様・API・検証境界：[four/native-renderer.md](four/native-renderer.md)。
 
 - 🟢 [Done] native Window callback自動配線、worker公開後のScene変更通知、on-demand redraw scheduler。
@@ -489,12 +528,12 @@ Group commit仕様・計測・制約：four/group-commit-performance.md。
 仕様・接続・検証境界：[four/native-redraw.md](four/native-redraw.md)。
 
 - 🟢 [Done] camera CPU計算・互換テスト追加（Rust 3／JS 5）、既存Document／native scheduler回帰を検証。
-- ⭕️ [Pending] 新WASM camera bindingのtargetビルド・browser／GPU表示検証。
+- 🟢 [Done] 新WASM camera bindingをビルドし、ChromeのMetal WebGPUで焦点距離とview offsetを設定して描画。
 仕様と制約：[camera.md](camera.md)。
 
 - 🟢 [Done] geometry・分割flags、checkpoint／journal v6とv1–5移行、content hash v2。
 - 🟢 [Done] Box・混在形状の差分描画計画、形状のみの更新・history・末尾復旧・再送、writer unlockの回帰検証。
-- ⭕️ [Pending] 3形状の実GPU／WASM表示。Metal adapter取得不可。
+- 🟢 [Done] 3形状のMetal実GPUテストとChrome WASM／WebGPU表示を確認。
 仕様・制約：[geometry.md](geometry.md)。
 
 ## MuTracerの設計参照

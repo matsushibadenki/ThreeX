@@ -185,13 +185,11 @@ pub async fn register_selected_asset_batch<R: Runtime>(
         .map_err(|_| error("queue_full"))?;
     let selection = {
         let ingress = host.ingress.lock().map_err(|_| error("stopped"))?;
-        if ingress.stopped || !ingress.grants.contains_key(label) {
-            return Err(error("forbidden"));
-        }
+        let owner = ingress.batch_owner(label, locale)?;
         host.batch_selections
             .lock()
             .map_err(|_| error("stopped"))?
-            .get(label)
+            .get(owner)
             .cloned()
             .ok_or_else(|| error("asset_selection_unavailable"))?
     };
@@ -268,19 +266,17 @@ pub(super) fn commit_selection(
 ) -> Result<String, ErrorDto> {
     let error = |code: &str| ErrorDto::host(code, locale);
     let ingress = ingress.lock().map_err(|_| error("stopped"))?;
-    if ingress.stopped || !ingress.grants.contains_key(label) {
-        return Err(error("forbidden"));
-    }
+    let owner = ingress.batch_owner(label, locale)?;
     let selections = selections.lock().map_err(|_| error("stopped"))?;
     if !selections
-        .get(label)
+        .get(owner)
         .is_some_and(|current| Arc::ptr_eq(current, selection))
     {
         return Err(error("asset_selection_changed"));
     }
     batches
         .register(
-            label,
+            owner,
             AssetBatchSpec {
                 source: selection.source.clone(),
                 reference: selection.reference,

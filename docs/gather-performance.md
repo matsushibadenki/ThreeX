@@ -69,7 +69,19 @@ GPU buffer確保、索引のqueue write、bind group生成、command encoding、
 - binding上限やworkgroup上限を超える場合、copy命令は多数になることがある。
 
 🟢 [Done] binding上限超過時の分割gather（partitioned-gather.md）。
-⭕️ [Pending] 実GPUでのcopy／computeの比較、閾値調整、GPU時間・電力、WASM／browser表示。
+🟢 [Done] Apple M4のMetalでcopy／gatherを比較した。各条件40サンプルの実行順を交互にし、CPUエンコード・送信時間とGPU完了までの経過時間を記録。後者はCPU待機とドライバーの影響も含む。
+
+| copy区間数 | copy完了 p50 | gather索引転送込み p50 | gather索引再利用 p50 |
+| ---: | ---: | ---: | ---: |
+| 64 | 2.88 ms | 2.92 ms | 3.27 ms |
+| 128 | 5.32 ms | 5.39 ms | 4.15 ms |
+| 256 | 3.88 ms | 3.65 ms | 2.87 ms |
+| 1,024 | 8.13 ms | 3.50 ms | 2.31 ms |
+| 8,192 | 72.59 ms | 4.59 ms | 5.85 ms |
+
+`cargo test --offline -p threex-renderer --lib hardware_gather_transfer_crossover -- --ignored --nocapture` で再計測できる。[試行別集計](benchmarks/gather-metal-transfer.csv)
+
+⭕️ [Pending] 複数機種・複数負荷での閾値の校正、GPU単体時間と電力、WASMのgatherパス。今回の単一機種の結果を受け、既存の64区間しきい値は維持する。
 
 ## テスト
 

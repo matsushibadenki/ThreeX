@@ -1030,4 +1030,90 @@ mod tests {
             assert!(device.pop_error_scope().await.is_none());
         });
     }
+    #[test]
+    #[ignore = "hardware transfer sweep for the gather threshold"]
+    fn hardware_gather_transfer_crossover() {
+        use std::time::Instant;
+        use wgpu::util::DeviceExt;
+        pollster::block_on(async {
+            let adapter = wgpu::Instance::default()
+                .request_adapter(&Default::default())
+                .await
+                .unwrap();
+            assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+            let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut gather = Gather::new(&device).unwrap();
+            let source = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gather threshold source"),
+                contents: &vec![7u8; 16_384 * 80],
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::STORAGE,
+            });
+            let destination = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gather threshold destination"),
+                size: 8192 * 80,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            println!("runs,path,submit_ms_p50,submit_ms_p95,complete_ms_p50,complete_ms_p95");
+            for runs in [16, 32, 64, 128, 256, 1024, 8192] {
+                let tasks = (0..runs).map(|index| [index * 2, index]).collect();
+                let plan =
+                    partition(&device.limits(), source.size(), destination.size(), tasks).unwrap();
+                let mut samples: [[Vec<f64>; 2]; 3] = Default::default();
+                for trial in 0..41 {
+                    for offset in 0..3 {
+                        let path = (trial + offset) % 3;
+                        let start = Instant::now();
+                        let mut encoder = device.create_command_encoder(&Default::default());
+                        if path == 0 {
+                            for index in 0..u64::from(runs) {
+                                encoder.copy_buffer_to_buffer(
+                                    &source,
+                                    index * 160,
+                                    &destination,
+                                    index * 80,
+                                    80,
+                                );
+                            }
+                        } else {
+                            gather.encode(
+                                &device,
+                                &queue,
+                                &mut encoder,
+                                0,
+                                [&source, &destination],
+                                (&plan, path == 1),
+                            );
+                        }
+                        let submitted = queue.submit([encoder.finish()]);
+                        let cpu_ms = start.elapsed().as_secs_f64() * 1000.;
+                        device
+                            .poll(wgpu::PollType::Wait {
+                                submission_index: Some(submitted),
+                                timeout: Some(std::time::Duration::from_secs(5)),
+                            })
+                            .unwrap();
+                        let completed_ms = start.elapsed().as_secs_f64() * 1000.;
+                        if trial > 0 {
+                            samples[path][0].push(cpu_ms);
+                            samples[path][1].push(completed_ms);
+                        }
+                    }
+                }
+                for (label, [cpu, complete]) in ["copy", "gather_upload", "gather_reuse"]
+                    .into_iter()
+                    .zip(&mut samples)
+                {
+                    cpu.sort_by(f64::total_cmp);
+                    complete.sort_by(f64::total_cmp);
+                    println!(
+                        "{runs},{label},{:.6},{:.6},{:.6},{:.6}",
+                        cpu[19], cpu[37], complete[19], complete[37]
+                    );
+                }
+            }
+            assert!(device.pop_error_scope().await.is_none());
+        });
+    }
 }

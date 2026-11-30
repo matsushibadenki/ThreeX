@@ -112,7 +112,8 @@ GPU readbackテストも、索引送信後にsourceだけを更新し、索引�
 cargo test -p threex-renderer gpu_gather_readback -- --ignored --nocapture
 ```
 
-⭕️ [Pending] 実行を試みたがMetal adapter NotFound。索引再利用の実GPU結果一致、時間・電力、
+🟢 [Done] Apple M4のMetalで索引再利用後のGPU readbackとCPU期待値の一致を確認。
+⭕️ [Pending] GPU時間・電力、
 WASM／browser表示は未検証。CPU模擬とWGSL validationを実GPU検証の代替とは扱わない。
 
 English: Full-bank gather plans and GPU indices are reused while topology, capacities and limits match.

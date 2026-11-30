@@ -94,14 +94,102 @@ export class CommandBridge {
  }
 }
 export class WebGPURenderer {
- constructor({canvas}={}){this.domElement=canvas??document.createElement('canvas');this.bridge=new CommandBridge();this.runtime=null;}
- async init(){const wasm=await import('./wasm/threex_wasm.js');await wasm.default();this.runtime=await wasm.Runtime.create(this.domElement);return this;}
+ #initializing = null;
+ #lastCamera = null;
+
+ constructor({canvas} = {}) {
+  this.domElement = canvas ?? document.createElement('canvas');
+  this.bridge = new CommandBridge();
+  this.runtime = null;
+ }
+
+ get deviceLost() { return this.runtime?.device_lost ?? false; }
+
+ async init() {
+  if (this.#initializing) {
+   if (!this.#initializing.cancelled) return this.#initializing.promise;
+   await this.#initializing.promise.catch(() => {});
+   return this.init();
+  }
+  if (this.runtime && !this.deviceLost) return this;
+  this.runtime?.free();
+  this.runtime = null;
+
+  const attempt = {};
+  this.#initializing = attempt;
+  attempt.promise = this.#initialize(attempt);
+  return attempt.promise;
+ }
+
+ async #initialize(attempt) {
+  try {
+   const {width, height} = this.domElement;
+   const candidate = await this.#createRuntime();
+   if (attempt.cancelled) {
+    candidate.free();
+    throw Error('Renderer disposed while initializing');
+   }
+
+   const bridge = new CommandBridge();
+   try {
+    const scene = this.bridge.scene;
+    if (scene && !scene._disposed) {
+     this.domElement.width = width;
+     this.domElement.height = height;
+     this.#draw(candidate, bridge, scene, this.#lastCamera);
+    }
+   } catch (error) {
+    candidate.free();
+    throw error;
+   }
+   this.runtime = candidate;
+   this.bridge = bridge;
+   return this;
+  } finally {
+   if (this.#initializing === attempt) this.#initializing = null;
+  }
+ }
+
+ async #createRuntime() {
+  const wasm = await import('./wasm/threex_wasm.js');
+  await wasm.default();
+  const offscreen = typeof OffscreenCanvas !== 'undefined' && this.domElement instanceof OffscreenCanvas;
+  return offscreen
+   ? wasm.Runtime.create_offscreen(this.domElement)
+   : wasm.Runtime.create(this.domElement);
+ }
+
+ async recover() { return this.init(); }
+
  setSize(width,height){if(!Number.isFinite(width)||!Number.isFinite(height)||width<1||height<1)throw Error('Invalid viewport');this.domElement.width=Math.floor(width);this.domElement.height=Math.floor(height);}
- render(scene,camera){if(!this.runtime)throw Error('Call await renderer.init() first');if(!(camera instanceof PerspectiveCamera))throw Error('Expected PerspectiveCamera');const state=cameraState(camera);const batch=this.bridge.encode(scene);this.runtime.render_camera(batch.bytes,state.nodes,state.projection,this.domElement.width,this.domElement.height);batch.commit();}
- dispose(){this.runtime?.free();this.runtime=null;this.bridge=new CommandBridge();}
+
+ #draw(runtime, bridge, scene, camera) {
+  if (!(camera instanceof PerspectiveCamera)) throw Error('Expected PerspectiveCamera');
+  const state = cameraState(camera);
+  const batch = bridge.encode(scene);
+  runtime.render_camera(batch.bytes, state.nodes, state.projection, this.domElement.width, this.domElement.height);
+  batch.commit();
+ }
+
+ render(scene, camera) {
+  if (!this.runtime) throw Error('Call await renderer.init() first');
+  if (this.deviceLost) throw Error('WebGPU device lost. Call await renderer.recover()');
+  this.#draw(this.runtime, this.bridge, scene, camera);
+  this.#lastCamera = camera;
+ }
+
+ dispose() {
+  if (this.#initializing) this.#initializing.cancelled = true;
+  this.#lastCamera = null;
+  this.runtime?.free();
+  this.runtime = null;
+  this.bridge = new CommandBridge();
+ }
 }
 
 export { bindNativePicking } from "./native-picking.js";
 export { bindNativeAssetBatch } from "./native-asset-batch.js";
 
-export { mountNativeAssetJobs } from "./native-asset-jobs.js";
+export { mountDockableNativeAssetJobs, mountNativeAssetJobs } from "./native-asset-jobs.js";
+
+export { mountWorkspacePanel } from "./native-workspace-panel.js";

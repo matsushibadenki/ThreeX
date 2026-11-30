@@ -3,6 +3,7 @@ name = "threex-storage"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
+gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
 sha2 = "0.10.9"
 threex-core = { path = "../core" }
 threex-renderer = { path = "../renderer" }

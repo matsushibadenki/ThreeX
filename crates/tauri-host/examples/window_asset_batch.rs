@@ -24,6 +24,10 @@ use threex_tauri_host::{Access, AssetBatchSpec, HostConfig, IpcHost, WindowGrant
 mod dialog;
 
 #[cfg(feature = "asset-job-dialog")]
+#[path = "asset_batch_smoke/docking.rs"]
+mod docking;
+
+#[cfg(feature = "asset-job-dialog")]
 #[tauri::command]
 async fn batch_smoke_change_selection(app: tauri::AppHandle, clear: bool) -> Result<(), String> {
     // Leave time for the genuine native sheet to appear before the other WebView changes selection.
@@ -41,13 +45,17 @@ struct Assets;
 impl<R: Runtime> tauri::Assets<R> for Assets {
     fn get(&self, key: &AssetKey) -> Option<Cow<'_, [u8]>> {
         Some(Cow::Borrowed(match key.as_ref() {
-            "/index.html" => include_bytes!("window_asset_batch.html"),
+            "/index.html" | "/dock-jobs.html" => include_bytes!("window_asset_batch.html"),
             "/native-asset-batch.js" => {
                 include_bytes!("../../../packages/threex/native-asset-batch.js")
             }
             "/native-asset-jobs.js" => {
                 include_bytes!("../../../packages/threex/native-asset-jobs.js")
             }
+            "/native-workspace-panel.js" => {
+                include_bytes!("../../../packages/threex/native-workspace-panel.js")
+            }
+            "/asset-jobs-docking.js" => include_bytes!("asset_batch_smoke/docking.js"),
             "/viewport.html" => include_bytes!("asset_batch_smoke/viewport.html"),
             "/native-picking.js" => include_bytes!("../../../packages/threex/native-picking.js"),
             _ => return None,
@@ -193,6 +201,11 @@ fn window(root: &Path, phase: &str, checkpoint: Option<String>) {
     let host =
         tauri::async_runtime::block_on(IpcHost::open(root.join("document"), config())).unwrap();
     let dialog_case = phase.starts_with("dialog-");
+    let dock_case = phase == "dock-jobs" || phase.starts_with("dock-layout-");
+    #[cfg(feature = "asset-job-dialog")]
+    if dock_case {
+        docking::connect(&host, root, phase);
+    }
     #[cfg(feature = "asset-job-dialog")]
     if dialog_case {
         dialog::connect(&host, root, phase);
@@ -233,8 +246,11 @@ fn window(root: &Path, phase: &str, checkpoint: Option<String>) {
     } else {
         PAGES
     };
+    // Full debug-mode recovery includes two sets of 1536 durable page writes.
+    let timeout_secs = if phase == "resume" { 180 } else { 80 };
     let config = serde_json::json!({
         "phase": phase, "pages": pages_override.unwrap_or(pages), "restored": restored,
+        "timeoutMs": timeout_secs * 1000,
     });
     let host_handler = threex_tauri_host::invoke_handler();
     let reporter: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
@@ -245,14 +261,33 @@ fn window(root: &Path, phase: &str, checkpoint: Option<String>) {
     let builder = tauri::Builder::default();
     #[cfg(feature = "asset-job-dialog")]
     let builder = builder.plugin(tauri_plugin_dialog::init());
+    #[cfg(feature = "asset-job-dialog")]
+    let builder = if dock_case {
+        docking::configure(builder, root, phase)
+    } else {
+        builder
+    };
+    #[cfg(feature = "asset-job-dialog")]
+    let dock_smoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
+        tauri::generate_handler![docking::dock_job_smoke];
     builder
         .manage(host)
         .manage(Run {
             report: root.join(format!("{phase}.json")),
             wait_for_kill: phase.starts_with("crash-")
+                || matches!(
+                    phase,
+                    "dock-layout-crash"
+                        | "dock-layout-before-replace"
+                        | "dock-layout-after-replace"
+                )
                 || matches!(phase, "dialog-retry-crash" | "repair-crash"),
         })
         .invoke_handler(move |invoke| {
+            #[cfg(feature = "asset-job-dialog")]
+            if dock_case && invoke.message.command() == "dock_job_smoke" {
+                return dock_smoke(invoke);
+            }
             #[cfg(feature = "asset-job-dialog")]
             if invoke.message.command() == "batch_smoke_change_selection" {
                 return change_selection(invoke);
@@ -264,37 +299,48 @@ fn window(root: &Path, phase: &str, checkpoint: Option<String>) {
             }
         })
         .setup(move |app| {
-            if dialog_case {
+            if dialog_case || dock_case {
                 tauri::WebviewWindowBuilder::new(
                     app,
                     "main",
                     tauri::WebviewUrl::App("viewport.html".into()),
                 )
+                .initialization_script(format!("window.showDockedJobs = {dock_case};"))
                 .title("ThreeX Viewport")
-                .inner_size(320., 220.)
+                .inner_size(
+                    if dock_case { 440. } else { 320. },
+                    if dock_case { 460. } else { 220. },
+                )
                 .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
                 .build()?;
             }
-            tauri::WebviewWindowBuilder::new(
-                app,
-                WINDOW,
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .title("ThreeX Asset Batch")
-            .inner_size(440., 350.)
-            .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
-            .initialization_script(format!("window.batchConfig = {config};"))
-            .build()?;
+            if dock_case {
+                app.state::<threex_tauri_host::WorkspacePanels>()
+                    .restore(app.handle())?;
+            }
+            if !dock_case {
+                tauri::WebviewWindowBuilder::new(
+                    app,
+                    WINDOW,
+                    tauri::WebviewUrl::App("index.html".into()),
+                )
+                .title("ThreeX Asset Batch")
+                .inner_size(440., 350.)
+                .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
+                .initialization_script(format!("window.batchConfig = {config};"))
+                .build()?;
+            }
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(90));
+                std::thread::sleep(std::time::Duration::from_secs(timeout_secs + 10));
                 eprintln!("WebView verification timed out");
                 handle.exit(1);
             });
             Ok(())
         })
-        .run(tauri::test::mock_context(Assets))
-        .unwrap();
+        .build(tauri::test::mock_context(Assets))
+        .unwrap()
+        .run(threex_tauri_host::WorkspacePanels::on_run_event);
 }
 
 fn child(root: &Path, phase: &str) -> serde_json::Value {
@@ -407,6 +453,62 @@ fn main() {
         }
         #[cfg(feature = "asset-job-dialog")]
         Some("--register") => verify_registration(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-jobs") => docking::verify(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout") => docking::verify_layout(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-crash") => docking::verify_layout_crash(None),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-before-replace") => {
+            docking::verify_layout_crash(Some(threex_tauri_host::LayoutSavePoint::BeforeReplace))
+        }
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-after-replace") => {
+            docking::verify_layout_crash(Some(threex_tauri_host::LayoutSavePoint::AfterReplace))
+        }
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-rollback") => docking::verify_layout_rollback(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-staged-only") => docking::verify_layout_staged_only(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-lost-both") => docking::verify_layout_lost_both(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-corrupt-final") => docking::verify_layout_corrupt_final(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-truncated-final") => docking::verify_layout_truncated_final(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-empty-final") => docking::verify_layout_empty_final(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-unsupported-version") => docking::verify_layout_unsupported_version(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-missing-panels") => docking::verify_layout_missing_panels(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-array-panels") => docking::verify_layout_array_panels(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-null-panels") => docking::verify_layout_null_panels(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-string-panels") => docking::verify_layout_string_panels(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-numeric-panels") => docking::verify_layout_numeric_panels(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-boolean-panels") => docking::verify_layout_boolean_panels(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-missing-floating") => docking::verify_layout_missing_floating(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-string-floating") => docking::verify_layout_string_floating(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-numeric-floating") => docking::verify_layout_numeric_floating(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-null-floating") => docking::verify_layout_null_floating(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-array-floating") => docking::verify_layout_array_floating(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-object-floating") => docking::verify_layout_object_floating(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-string-bounds") => docking::verify_layout_string_bounds(),
+        #[cfg(feature = "asset-job-dialog")]
+        Some("--dock-layout-numeric-bounds") => docking::verify_layout_numeric_bounds(),
         #[cfg(feature = "asset-job-dialog")]
         Some("--dialog-selection") => dialog::verify(),
         #[cfg(feature = "asset-job-dialog")]

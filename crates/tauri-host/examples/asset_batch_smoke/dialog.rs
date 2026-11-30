@@ -99,7 +99,7 @@ fn asset(root: &Path, index: usize, retry: bool) -> AssetRef {
     reference
 }
 
-fn seed(root: &Path, retry: bool) -> AssetRef {
+pub(super) fn seed(root: &Path, retry: bool) -> AssetRef {
     let mut document = AutosaveDocument::open(DocumentStore::new(root.join("document"))).unwrap();
     let mut commands = Vec::new();
     let references = [asset(root, 0, retry), asset(root, 1, retry)];

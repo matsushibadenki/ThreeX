@@ -226,6 +226,18 @@ impl Scheduler {
         desired: (u32, u32),
         progressive: bool,
     ) -> Result<RedrawHandle, ErrorDto> {
+        self.register_size_with(label, configured, desired, progressive, || Ok(handle))
+    }
+
+    /// Reserve scheduler capacity before attempting to publish a native surface.
+    pub(crate) fn register_size_with(
+        &self,
+        label: &str,
+        configured: (u32, u32),
+        desired: (u32, u32),
+        progressive: bool,
+        attach: impl FnOnce() -> Result<SurfaceHandle, ErrorDto>,
+    ) -> Result<RedrawHandle, ErrorDto> {
         let mut state = self
             .shared
             .state
@@ -237,6 +249,7 @@ impl Scheduler {
         if !state.views.contains_key(label) && state.views.len() >= 16 {
             return Err(ErrorDto::host("surface_capacity", Locale::En));
         }
+        let handle = attach()?;
         if !state.views.get(label).is_some_and(|v| v.handle == handle) {
             let camera = state.views.get(label).map(|v| v.camera).unwrap_or_else(|| {
                 let mut m = [0; 16];
@@ -352,6 +365,10 @@ impl RedrawHandle {
         shared.wake.notify_all();
         Ok(())
     }
+    pub(crate) fn surface_handle(&self) -> SurfaceHandle {
+        self.handle
+    }
+
     pub fn request_redraw(&self) -> Result<(), ErrorDto> {
         self.update(View::invalidate)
     }

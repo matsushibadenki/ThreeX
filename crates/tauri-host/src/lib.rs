@@ -11,7 +11,11 @@ mod batch_registration;
 ))]
 pub use batch_registration::AssetBatchSelection;
 mod dto;
+mod panels;
 pub use batch_jobs::{AssetBatchSpec, AssetBatchStatus};
+#[cfg(feature = "native-gpu-smoke")]
+pub use panels::LayoutSavePoint;
+pub use panels::{PanelConfig, WorkspacePanels};
 pub mod redraw;
 pub mod surface;
 pub use dto::{EditAction, ErrorDto, IpcReply, IpcRequest, Locale, RetryAdvice, StateDto};
@@ -81,6 +85,20 @@ struct Ingress {
     next: u64,
     grants: BTreeMap<String, Grant>,
     stopped: bool,
+    batch_panels: BTreeMap<String, String>,
+}
+impl Ingress {
+    fn batch_owner<'a>(&'a self, caller: &'a str, locale: Locale) -> Result<&'a str, ErrorDto> {
+        let owner = self
+            .batch_panels
+            .get(caller)
+            .map(String::as_str)
+            .unwrap_or(caller);
+        if self.stopped || !self.grants.contains_key(caller) || !self.grants.contains_key(owner) {
+            return Err(ErrorDto::host("forbidden", locale));
+        }
+        Ok(owner)
+    }
 }
 pub struct IpcHost {
     owner: Mutex<Option<JournalWorker>>,
@@ -90,7 +108,7 @@ pub struct IpcHost {
     pending: Arc<tokio::sync::Semaphore>,
     dev: Option<tauri::Url>,
     surfaces: threex_renderer::native::NativeSurfaces,
-    scheduler: redraw::Scheduler,
+    scheduler: Arc<redraw::Scheduler>,
     batches: Arc<batch_jobs::Jobs>,
     #[cfg(all(
         feature = "asset-job-dialog",
@@ -253,6 +271,7 @@ impl IpcHost {
         let batches = Arc::new(batch_jobs::Jobs::open(&root, document.to_string())?);
         let client = owner.client();
         let ingress = Arc::new(Mutex::new(Ingress {
+            batch_panels: BTreeMap::new(),
             next: 1,
             grants,
             stopped: false,
@@ -272,7 +291,7 @@ impl IpcHost {
             pending,
             dev,
             surfaces,
-            scheduler,
+            scheduler: Arc::new(scheduler),
             batches,
             #[cfg(all(
                 feature = "asset-job-dialog",
@@ -299,6 +318,30 @@ impl IpcHost {
                     && url.host_str() == dev.host_str()
                     && url.port_or_known_default() == dev.port_or_known_default()
             })
+    }
+    /// Let a docked workspace present the floating panel's existing batch jobs and selection.
+    /// This delegation applies only to asset batch IPC.
+    pub fn bind_docked_asset_jobs(&self, workspace: &str, panel: &str) -> Result<(), ErrorDto> {
+        let error = |code| ErrorDto::host(code, Locale::En);
+        let mut ingress = self.ingress.lock().map_err(|_| error("stopped"))?;
+        if ingress.stopped
+            || workspace == panel
+            || !ingress.grants.contains_key(workspace)
+            || !ingress.grants.contains_key(panel)
+        {
+            return Err(error("forbidden"));
+        }
+        if ingress.batch_panels.contains_key(workspace)
+            || ingress.batch_panels.contains_key(panel)
+            || ingress
+                .batch_panels
+                .values()
+                .any(|target| target == workspace || target == panel)
+        {
+            return Err(error("invalid_request"));
+        }
+        ingress.batch_panels.insert(workspace.into(), panel.into());
+        Ok(())
     }
     /// Trusted Rust host may revoke a window. Previously accepted edits still finish.
     pub fn revoke_window(&self, label: &str) -> Result<(), ErrorDto> {
@@ -430,6 +473,7 @@ impl IpcHost {
                 self.invalidate_batch_pick(label, None)?;
                 return Ok(IpcReply::PickCleared);
             }
+            let owner = ingress.batch_owner(label, locale)?;
             let IpcRequest::AssetBatch { job, action, .. } = &request else {
                 #[cfg(not(all(
                     feature = "asset-job-dialog",
@@ -444,7 +488,7 @@ impl IpcHost {
                     .batch_selections
                     .lock()
                     .map_err(|_| ErrorDto::host("stopped", locale))?
-                    .get(label)
+                    .get(owner)
                     .map(|selected| {
                         format!(
                             "{} · r{}",
@@ -454,7 +498,7 @@ impl IpcHost {
                     });
                 return self
                     .batches
-                    .list(label, locale)
+                    .list(owner, locale)
                     .map(|jobs| IpcReply::AssetBatches { jobs, selection });
             };
             let id = job
@@ -462,7 +506,7 @@ impl IpcHost {
                 .map_err(|_| ErrorDto::host("invalid_request", locale))?;
             return self
                 .batches
-                .command(label, id, *action, locale)
+                .command(owner, id, *action, locale)
                 .map(|job| IpcReply::AssetBatch { job });
         }
         let (receiver, hello, session, scheduled) = {
@@ -770,7 +814,7 @@ fn has_remote_scope(scopes: Option<&[tauri::utils::acl::resolved::ResolvedComman
 pub fn invoke_handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static
 {
     let generated: fn(tauri::ipc::Invoke<R>) -> bool =
-        tauri::generate_handler![commands::document_ipc];
+        tauri::generate_handler![commands::document_ipc, panels::workspace_panel];
     #[cfg(all(
         feature = "asset-job-dialog",
         not(any(target_os = "android", target_os = "ios"))
@@ -779,8 +823,10 @@ pub fn invoke_handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         tauri::generate_handler![batch_registration::register_selected_asset_batch];
     move |invoke: tauri::ipc::Invoke<R>| {
         let name = invoke.message.command();
-        if matches!(name, "document_ipc" | "register_selected_asset_batch")
-            && has_remote_scope(invoke.acl.as_deref())
+        if matches!(
+            name,
+            "document_ipc" | "register_selected_asset_batch" | "workspace_panel"
+        ) && has_remote_scope(invoke.acl.as_deref())
         {
             invoke
                 .resolver
@@ -806,14 +852,17 @@ pub fn create_webview_window<R: Runtime>(
     tauri::WebviewWindowBuilder::new(app, label, url).build()
 }
 
-/// Registers this library's single command and managed application host.
+/// Registers the command handlers and managed application host.
 pub fn attach<R: Runtime>(builder: tauri::Builder<R>, host: IpcHost) -> tauri::Builder<R> {
     #[cfg(all(
         feature = "asset-job-dialog",
         not(any(target_os = "android", target_os = "ios"))
     ))]
     let builder = builder.plugin(tauri_plugin_dialog::init());
-    builder.manage(host).invoke_handler(invoke_handler())
+    builder
+        .manage(host)
+        .on_window_event(WorkspacePanels::on_window_event)
+        .invoke_handler(invoke_handler())
 }
 
 #[cfg(test)]

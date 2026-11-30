@@ -130,7 +130,8 @@ pageの到着・失敗・退避はSceneのInstanceを再packingせず、既存ga
 - 🟢 [Done] 実file seek/read、欠落・途中切断・破損detailでもresident rootを維持する。
 - 🟢 [Done] primitive除外rangeの境界、assetのkind変更・hide/show・packed index移動、RGB変更時の計画再構築なし。
 - 🟢 [Done] 1 slot差分・idle 0・gather索引再送なし、既存保存／再起動／receipt・障害復旧の回帰。
-- ⭕️ [Pending] native GPU testをproxy／root／detail・budget再作成・退避へ拡張したがMetal adapter NotFound。実GPU表示・readback・性能、WASM／browserは未検証。
+- 🟢 [Done] Apple M4のMetalでproxy／root／detail・budget再作成・退避、旧形式と量子化形式のGPU readbackを検証。
+- ⭕️ [Pending] このページ形式のWASM／browser描画と性能計測。
 - 🟢 [Done] G02-B：native worker／surfaceの有界loader dispatchとredraw。trusted Rustの明示LoadAsset要求から自動配送。
 - 🟠 [Next] G03-AのCPU可視判定・LOD選択。
 - 🔴 [Later] G03の多階層cluster／CPU可視判定、asset交互配置のbatching、G04の優先streaming・合計budget。
@@ -141,8 +142,11 @@ Universal-3Dのmesh入力検証・共有Batchを参照し、ThreeXは全triangle
 English: G02-A implements a bounded two-level asset container, SHA-256-verified seek/read, fixed-capacity page
 residency and a Rust Renderer path selecting detail, root or bounds proxy. Pending bytes count toward capacity;
 stale completions cannot allocate resources. Primitive exclusion and cached layout stamps preserve sparse uploads
-and gather-index reuse. Native host loader dispatch is implemented in G02-B; actual GPU display/readback is Pending.
+and gather-index reuse. Native host loader dispatch is implemented in G02-B. Metal display and readback passed the native integration suite.
 
 简体中文：G02-A实现两级asset格式、SHA-256校验的按页读取、有界page pool及Rust Renderer绘制路径，按详细／root／bounds proxy回退。
 pending也计入容量，过期结果在资源生成前被拒绝。保留差分上传及gather索引复用，普通RGB变化不重建asset布局。
 G02-B已实现native host的有界loader配送；实际GPU显示与回读保持Pending。未增加符号链接依赖。
+
+
+`hardware_checkpoint_reopens_asset_geometry` は、Document checkpointを再読込した後に永続参照からディスク上のルートを読み、再構築したMetal Rendererの出力を保存前と全ピクセル照合する。保存前のjob guardは復元後に拒否される。

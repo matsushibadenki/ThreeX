@@ -10,6 +10,8 @@ pub mod asset_revision;
 pub mod picking;
 pub mod scene_picking;
 
+pub mod gltf_geometry;
+
 pub mod hierarchy_asset;
 pub mod hierarchy_builder;
 pub use asset_loader::{
@@ -528,10 +530,12 @@ mod tests {
         let old = PreparedSave::capture(&d).unwrap();
         create(&mut d, 2);
         store.save(&d).unwrap();
-        assert!(matches!(
-            store.save_prepared(old),
-            Err(StorageError::StaleSave { latest_revision: 2 })
-        ));
+        let stale = store.save_prepared(old);
+        assert!(
+            matches!(stale, Err(StorageError::StaleSave { latest_revision: 2 })),
+            "expected stale save rejection, got {:?}",
+            stale.err()
+        );
         assert_eq!(store.load().unwrap().document.snapshot(), d.snapshot());
     }
     #[test]

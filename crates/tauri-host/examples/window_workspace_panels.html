@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ThreeX</title>
+<style>
+  :root { color-scheme: light dark; font: 14px system-ui; }
+  body { margin: 16px; }
+  aside { border: 1px solid GrayText; border-radius: 8px; width: min(100%, 320px); margin-left: auto; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; }
+  h1 { font-size: 1rem; margin: 0; }
+  button { min-width: 26px; min-height: 26px; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0; padding: 10px; border-top: 1px solid GrayText; }
+  dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  [role="alert"]:empty { display: none; }
+</style>
+<aside aria-labelledby="heading">
+  <header><h1 id="heading"></h1><button id="placement" type="button"></button></header>
+  <dl id="document">
+    <dt></dt><dd id="identity"></dd>
+    <dt></dt><dd id="revision"></dd>
+    <dt></dt><dd id="objects"></dd>
+  </dl>
+  <p role="alert"></p>
+</aside>
+<script type="module">
+  import {mountWorkspacePanel} from './native-workspace-panel.js';
+  const floating = location.pathname.endsWith('/panel.html');
+  const language = navigator.language.toLowerCase();
+  const locale = language.startsWith('ja') ? 'ja' : language.startsWith('zh') ? 'zh-CN' : 'en';
+  document.documentElement.lang = locale;
+  const terms = {
+    en: ['Document', 'Document ID', 'Revision', 'Objects'],
+    ja: ['ドキュメント', 'ドキュメントID', 'リビジョン', 'オブジェクト'],
+    'zh-CN': ['文档', '文档 ID', '修订版本', '对象'],
+  }[locale];
+  document.querySelector('#heading').textContent = terms[0];
+  document.querySelectorAll('dt').forEach((term, index) => term.textContent = terms[index + 1]);
+
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const documentIpc = payload => invoke('document_ipc', {payload: {...payload, locale}});
+  const button = document.querySelector('#placement');
+  const content = document.querySelector('#document');
+  const error = document.querySelector('[role="alert"]');
+  const hello = await documentIpc({type: 'hello'});
+  const document_id = hello.state.document_id;
+  const inspect = async () => {
+    const {state} = await documentIpc({type: 'inspect', document_id});
+    for (const [id, field] of [['identity', 'document_id'], ['revision', 'revision'], ['objects', 'objects']]) {
+      document.getElementById(id).textContent = state[field];
+    }
+    return state;
+  };
+  await mountWorkspacePanel({invoke, panel: 'document-panel', button, content, error, floating, locale, onDock: inspect});
+  await inspect();
+  window.addEventListener('focus', () => void inspect().catch(failure => error.textContent = failure.message));
+  const smoke = await import('./smoke.js').catch(() => null);
+  if (smoke) await smoke.run({invoke, documentIpc, floating, hello, inspect, button, content});
+</script>

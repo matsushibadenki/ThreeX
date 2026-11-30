@@ -17,18 +17,20 @@
   [role="status"] { grid-column: 1 / -1; }
   [role="alert"]:empty { display: none; }
 </style>
+<header id="job-docking" hidden><button id="job-placement" type="button"></button></header>
+<p id="job-error" role="alert"></p>
 <main id="jobs"></main>
 <script type="module">
   import {mountNativeAssetJobs} from './native-asset-jobs.js';
 
   const invoke = window.__TAURI_INTERNALS__.invoke;
-  const config = window.batchConfig;
+  const config = window.batchConfig ?? {phase: 'dock-jobs'};
   const root = document.getElementById('jobs');
   const report = data => invoke('batch_smoke_report', {report: data});
   function check(value, message) { if (!value) throw new Error(message); }
 
   async function until(predicate, allowExpectedError = false) {
-    const deadline = performance.now() + 80000;
+    const deadline = performance.now() + config.timeoutMs;
     while (!predicate()) {
       if (!allowExpectedError) check(!root.querySelector('[role="alert"]')?.textContent, root.querySelector('[role="alert"]')?.textContent);
       check(performance.now() < deadline, 'job list did not reach the expected state');
@@ -61,7 +63,11 @@
   try {
     const registering = config.phase === 'register';
     const dialogCase = config.phase.startsWith('dialog-');
-    if (config.phase === 'resume-retry' || config.phase === 'repair-crash') {
+    if (config.phase === 'dock-jobs') {
+      document.getElementById('job-docking').hidden = false;
+      const {runDocking} = await import('./asset-jobs-docking.js');
+      await runDocking({root, invoke, floating: true});
+    } else if (config.phase === 'resume-retry' || config.phase === 'repair-crash') {
       await mountNativeAssetJobs({root, invoke, locale:'ja'});
       const rows = root.querySelectorAll('[data-job]');
       check(rows.length === 1 && rows[0].dataset.job === '1', 'expected only the retry job after restart');
@@ -89,7 +95,7 @@
       exportButton.click();
       await until(() => clear ? selected() === 'アセット未選択' : selected().startsWith('2a2a2a2a'));
       check(pending, 'the dialog completed before the viewport selection changed');
-      const deadline = performance.now() + 80000;
+      const deadline = performance.now() + config.timeoutMs;
       while (pending && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
       check(stale === 'asset_selection_changed', 'stale OBJ request was not rejected');
       const hello = await invoke('document_ipc', {payload: {type:'hello'}});

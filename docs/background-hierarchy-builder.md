@@ -82,3 +82,10 @@ Universal-3DとのRust所有境界を維持し、MuTracerのコード・shader�
 English: A bounded dedicated CPU lane generates immutable THREEXA2 assets and reuses a verified session-local disk LRU keyed by actual source data, settings and builder version. Durable outputs survive cache eviction/shutdown. Admission guards reject stale binding, and existing actor/protocol commits retain replay deduplication. Persistent cache indexing and global view/cut optimization remain future work; hardware performance and durability tests are Pending.
 
 简体中文：已实现有界专用CPU lane和经过验证的session磁盘LRU，key包括真实输入、生成设置和builder version。公开asset不会随cache退避或builder关闭而删除。生成开始时的guard拒绝过期绑定，现有actor／protocol保持再送去重。跨重启cache index及view／cut优化仍待实现，实机性能和持久性验证保持Pending。
+
+
+## 永続キャッシュ / Persistent cache / 持久缓存
+
+`HierarchyBuilder::start_persistent` は `threex-cache-v1` を排他的にロックする。geometryファイルを同期して公開した後、生成キーに対応するアセット参照を56バイトのインデックスとして保存する。再起動時は不完全な参照、参照のないgeometry、ビルダーの一時ファイルを回収し、既存の出力先と無関係なファイルを保持する。有効なインデックスは件数・バイト予算内で復元し、再利用時に全ページのハッシュを検証する。通常の `start` はセッション内キャッシュを使用する。
+
+The persistent entry point restores validated index records under an exclusive lock and rebuilds corrupt payloads on demand. 已有输出保留，持久缓存启动时清理中断残留，并按预算恢复索引。

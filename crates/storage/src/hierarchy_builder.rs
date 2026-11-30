@@ -1,4 +1,4 @@
-//! Single bounded CPU lane with session-local disk LRU and durable output copies.
+//! Single bounded CPU lane with a disk LRU and durable output copies.
 use crate::hierarchy_asset::{HierarchyAssetReader, write_compressed_hierarchy_asset};
 use std::{
     collections::BTreeMap,
@@ -212,10 +212,12 @@ struct Job {
     guard: Option<AssetJobGuard>,
 }
 static SERIAL: AtomicU64 = AtomicU64::new(1);
-struct Directory(PathBuf);
+struct Directory(PathBuf, Option<File>);
 impl Drop for Directory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.1.is_none() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 type BuildFn =
@@ -232,24 +234,31 @@ impl HierarchyBuilder {
         cache_root: impl AsRef<Path>,
         config: BuilderConfig,
     ) -> Result<Self, BuildFailure> {
-        Self::start_with(
-            cache_root.as_ref(),
-            config,
-            Arc::new(|input, settings| {
-                SimplifiedClusters::build(
-                    &input.vertices,
-                    &input.triangles,
-                    &input.locks,
-                    settings.cluster,
-                    settings.parents,
-                )
-            }),
-        )
+        Self::start_with(cache_root.as_ref(), config, Arc::new(build_hierarchy))
     }
+
+    /// Reuse validated disk cache entries across builder restarts. Only one
+    /// persistent builder can own a cache root at a time.
+    pub fn start_persistent(
+        cache_root: impl AsRef<Path>,
+        config: BuilderConfig,
+    ) -> Result<Self, BuildFailure> {
+        Self::start_mode(cache_root.as_ref(), config, Arc::new(build_hierarchy), true)
+    }
+
     fn start_with(
         root: &Path,
         config: BuilderConfig,
         build: Arc<BuildFn>,
+    ) -> Result<Self, BuildFailure> {
+        Self::start_mode(root, config, build, false)
+    }
+
+    fn start_mode(
+        root: &Path,
+        config: BuilderConfig,
+        build: Arc<BuildFn>,
+        persistent: bool,
     ) -> Result<Self, BuildFailure> {
         if config.max_jobs == 0
             || config.max_jobs > 64
@@ -262,36 +271,42 @@ impl HierarchyBuilder {
             return Err(BuildFailure::Limit);
         }
         fs::create_dir_all(root).map_err(|_| BuildFailure::Io)?;
-        let directory = (0..32)
-            .find_map(|_| {
-                let path = root.join(format!(
-                    "threex-build-{}-{}",
-                    std::process::id(),
-                    SERIAL.fetch_add(1, Ordering::Relaxed)
-                ));
-                match fs::create_dir(&path) {
-                    Ok(()) => Some(Ok(Directory(path))),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(_) => Some(Err(BuildFailure::Io)),
-                }
-            })
-            .unwrap_or(Err(BuildFailure::Io))?;
+        let directory = if persistent {
+            persistent_directory(root)?
+        } else {
+            (0..32)
+                .find_map(|_| {
+                    let path = root.join(format!(
+                        "threex-build-{}-{}",
+                        std::process::id(),
+                        SERIAL.fetch_add(1, Ordering::Relaxed)
+                    ));
+                    match fs::create_dir(&path) {
+                        Ok(()) => Some(Ok(Directory(path, None))),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                        Err(_) => Some(Err(BuildFailure::Io)),
+                    }
+                })
+                .unwrap_or(Err(BuildFailure::Io))?
+        };
         let admission = Arc::new(Mutex::new(Admission::default()));
         let metrics = Arc::new(Metrics::default());
-        let m = metrics.clone();
+        let mut cache = Cache {
+            directory,
+            entries: BTreeMap::new(),
+            bytes: 0,
+            clock: 0,
+            unhealthy: false,
+            config,
+            metrics: metrics.clone(),
+        };
+        if persistent {
+            cache.restore()?;
+        }
         let (sender, receiver) = mpsc::sync_channel::<Job>(config.max_jobs);
         let thread = thread::Builder::new()
             .name("threex-lod-builder".into())
             .spawn(move || {
-                let mut cache = Cache {
-                    directory,
-                    entries: BTreeMap::new(),
-                    bytes: 0,
-                    clock: 0,
-                    unhealthy: false,
-                    config,
-                    metrics: m,
-                };
                 while let Ok(job) = receiver.recv() {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         cache.process(&job, &*build)
@@ -433,6 +448,101 @@ impl Drop for HierarchyBuilder {
         let _ = self.finish();
     }
 }
+fn build_hierarchy(
+    input: &BuildInput,
+    settings: BuildSettings,
+) -> Result<SimplifiedClusters, SimplifyError> {
+    SimplifiedClusters::build(
+        &input.vertices,
+        &input.triangles,
+        &input.locks,
+        settings.cluster,
+        settings.parents,
+    )
+}
+
+fn persistent_directory(root: &Path) -> Result<Directory, BuildFailure> {
+    let path = root.join("threex-cache-v1");
+    match fs::create_dir(&path) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                return Err(BuildFailure::Io);
+            }
+        }
+        Err(_) => return Err(BuildFailure::Io),
+    }
+    let lock_path = path.join(".lock");
+    if fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(BuildFailure::Io);
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|_| BuildFailure::Io)?;
+    lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => BuildFailure::Busy,
+        fs::TryLockError::Error(_) => BuildFailure::Io,
+    })?;
+    File::open(root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| BuildFailure::Io)?;
+    Ok(Directory(path, Some(lock)))
+}
+
+fn index_key(stem: &str) -> Option<[u8; 32]> {
+    let ascii = stem.as_bytes();
+    if ascii.len() != 64
+        || !ascii
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut key = [0; 32];
+    for (byte, pair) in key.iter_mut().zip(ascii.as_chunks::<2>().0) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
+}
+
+const INDEX_BYTES: u64 = 56;
+
+fn read_index(path: &Path) -> Option<AssetRef> {
+    let mut record = [0; INDEX_BYTES as usize];
+    let mut file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() != record.len() as u64 {
+        return None;
+    }
+    file.read_exact(&mut record).ok()?;
+    AssetRef::new(
+        threex_core::AssetId::from_bytes(record[..16].try_into().ok()?)?,
+        u64::from_le_bytes(record[16..24].try_into().ok()?),
+        record[24..].try_into().ok()?,
+    )
+}
+
+fn write_index(path: &Path, reference: AssetRef) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+    file.write_all(&reference.id().bytes())?;
+    file.write_all(&reference.revision().to_le_bytes())?;
+    file.write_all(&reference.hash())?;
+    file.sync_all()?;
+    File::open(path.parent().unwrap())?.sync_all()
+}
+
+fn remove_owned(path: &Path) -> Result<(), BuildFailure> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => fs::remove_file(path).map_err(|_| BuildFailure::Io),
+        Ok(_) => Err(BuildFailure::Io),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(BuildFailure::Io),
+    }
+}
+
 struct Entry {
     path: PathBuf,
     reference: AssetRef,
@@ -463,8 +573,98 @@ fn cancelled(job: &Job) -> Result<(), BuildFailure> {
     }
 }
 impl Cache {
+    fn restore(&mut self) -> Result<(), BuildFailure> {
+        // Sidecars are the commit marker. Scan in bounded space and validate
+        // payloads on reuse, using the same verifier as the in-session cache.
+        for entry in fs::read_dir(&self.directory.0).map_err(|_| BuildFailure::Io)? {
+            let entry = entry.map_err(|_| BuildFailure::Io)?;
+            if !entry.file_type().map_err(|_| BuildFailure::Io)?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if let Some(stem) = name
+                .strip_prefix(".threex-asset-")
+                .and_then(|name| name.strip_suffix(".tmp"))
+                && let Some((pid, serial)) = stem.split_once('-')
+                && pid.parse::<u32>().is_ok()
+                && serial.parse::<u64>().is_ok()
+            {
+                remove_owned(&path)?;
+                continue;
+            }
+            let Some((stem, extension)) = name.rsplit_once('.') else {
+                continue;
+            };
+            let Some(key) = index_key(stem) else { continue };
+            if extension == "a2" {
+                if !fs::symlink_metadata(path.with_extension("ref"))
+                    .is_ok_and(|meta| meta.is_file())
+                {
+                    remove_owned(&path)?;
+                }
+                continue;
+            }
+            if extension != "ref" {
+                continue;
+            }
+            let asset = path.with_extension("a2");
+            let candidate = read_index(&path).and_then(|reference| {
+                let meta = fs::symlink_metadata(&asset).ok()?;
+                let bytes = meta.len().checked_add(INDEX_BYTES)?;
+                if !meta.is_file() || bytes > self.config.max_cache_bytes {
+                    return None;
+                }
+                let last = entry
+                    .metadata()
+                    .ok()?
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_micros() as u64;
+                Some(Entry {
+                    path: asset.clone(),
+                    reference,
+                    bytes,
+                    last,
+                })
+            });
+            let Some(candidate) = candidate else {
+                remove_owned(&path)?;
+                remove_owned(&asset)?;
+                continue;
+            };
+            self.bytes += candidate.bytes;
+            self.clock = self.clock.max(candidate.last);
+            self.entries.insert(key, candidate);
+            while self.entries.len() > self.config.max_cache_entries
+                || self.bytes > self.config.max_cache_bytes
+            {
+                let victim = *self
+                    .entries
+                    .iter()
+                    .min_by_key(|(key, entry)| (entry.last, **key))
+                    .unwrap()
+                    .0;
+                self.remove(victim)?;
+            }
+        }
+        File::open(&self.directory.0)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| BuildFailure::Io)?;
+        self.measure();
+        Ok(())
+    }
+
     fn remove(&mut self, key: [u8; 32]) -> Result<(), BuildFailure> {
         let entry = &self.entries[&key];
+        if self.directory.1.is_some() && remove_owned(&entry.path.with_extension("ref")).is_err() {
+            self.unhealthy = true;
+            return Err(BuildFailure::Io);
+        }
         match fs::remove_file(&entry.path) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -533,7 +733,14 @@ impl Cache {
                     &source,
                 )
                 .map_err(|_| BuildFailure::Limit)?;
-            let bytes = manifest.file_len();
+            let bytes = manifest
+                .file_len()
+                .checked_add(if self.directory.1.is_some() {
+                    INDEX_BYTES
+                } else {
+                    0
+                })
+                .ok_or(BuildFailure::Limit)?;
             if bytes > self.config.max_cache_bytes {
                 return Err(BuildFailure::Limit);
             }
@@ -567,6 +774,15 @@ impl Cache {
                 self.measure();
                 return Err(BuildFailure::Io);
             }
+            if self.directory.1.is_some()
+                && write_index(&path.with_extension("ref"), manifest.reference()).is_err()
+            {
+                // A partial sidecar and its payload are reconciled on restart.
+                self.bytes += bytes;
+                self.unhealthy = true;
+                self.measure();
+                return Err(BuildFailure::Io);
+            }
             self.entries.insert(
                 key,
                 Entry {
@@ -582,6 +798,13 @@ impl Cache {
         cancelled(job)?;
         let entry = self.entries.get_mut(&key).unwrap();
         entry.last = self.clock;
+        if self.directory.1.is_some() {
+            let sidecar =
+                File::open(entry.path.with_extension("ref")).map_err(|_| BuildFailure::Io)?;
+            sidecar
+                .set_modified(std::time::SystemTime::now())
+                .map_err(|_| BuildFailure::Io)?;
+        }
         publish(&entry.path, &job.destination, entry.reference, job)?;
         Ok(BuildArtifact {
             reference: entry.reference,
@@ -866,6 +1089,89 @@ mod tests {
         let artifact = wait(ticket);
         assert!(verify(artifact.path(), artifact.reference()));
     }
+    #[test]
+    fn persistent_cache_reuses_restart_entries_and_reclaims_incomplete_files() {
+        let temp = Temp::new();
+        let root = temp.0.join("cache");
+        let config = BuilderConfig {
+            max_cache_entries: 1,
+            ..Default::default()
+        };
+        let (input, settings) = fixture();
+        let first = HierarchyBuilder::start_persistent(&root, config).unwrap();
+        assert!(matches!(
+            HierarchyBuilder::start_persistent(&root, config),
+            Err(BuildFailure::Busy)
+        ));
+        let published = wait(
+            first
+                .try_submit(input.clone(), settings, temp.0.join("first"))
+                .unwrap(),
+        );
+        assert!(!published.cache_hit());
+        let reference = published.reference();
+        first.shutdown().unwrap();
+
+        let directory = root.join("threex-cache-v1");
+        let temp_leaf = directory.join(".threex-asset-999-1.tmp");
+        let orphan = directory.join(format!("{}.a2", "12".repeat(32)));
+        let broken_index = directory.join(format!("{}.ref", "34".repeat(32)));
+        let broken_asset = broken_index.with_extension("a2");
+        for path in [&temp_leaf, &orphan, &broken_index, &broken_asset] {
+            fs::write(path, b"interrupted").unwrap();
+        }
+        let unrelated = directory.join("user-note.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let reopened = HierarchyBuilder::start_persistent(&root, config).unwrap();
+        for path in [&temp_leaf, &orphan, &broken_index, &broken_asset] {
+            assert!(!path.exists());
+        }
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+        assert_eq!(reopened.stats().cache_entries, 1);
+        let hit = wait(
+            reopened
+                .try_submit(input.clone(), settings, temp.0.join("hit"))
+                .unwrap(),
+        );
+        assert!(hit.cache_hit());
+        assert_eq!(hit.reference(), reference);
+        assert_eq!(reopened.stats().builds, 0);
+        assert!(verify(hit.path(), reference));
+        reopened.shutdown().unwrap();
+
+        let payload = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "a2"))
+            .unwrap();
+        let mut bytes = fs::read(&payload).unwrap();
+        let last = bytes.last_mut().unwrap();
+        *last ^= 0xff;
+        fs::write(payload, bytes).unwrap();
+        let repair = HierarchyBuilder::start_persistent(&root, config).unwrap();
+        let repaired = wait(
+            repair
+                .try_submit(input.clone(), settings, temp.0.join("repaired"))
+                .unwrap(),
+        );
+        assert!(!repaired.cache_hit());
+        assert_eq!(repaired.reference(), reference);
+        assert_eq!(repair.stats().corrupt_rebuilds, 1);
+
+        let mut changed = settings;
+        changed.parents.simplify.max_error = 0.;
+        wait(
+            repair
+                .try_submit(input, changed, temp.0.join("new-key"))
+                .unwrap(),
+        );
+        assert_eq!(repair.stats().cache_entries, 1);
+        assert!(repair.stats().cache_bytes <= config.max_cache_bytes);
+        assert!(verify(published.path(), reference));
+        assert!(verify(repaired.path(), reference));
+    }
+
     #[test]
     fn lru_and_corruption_rebuild_do_not_remove_durable_outputs() {
         let t = Temp::new();

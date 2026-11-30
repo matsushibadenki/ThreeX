@@ -1007,3 +1007,75 @@ fn visible_tiles(
         );
     }
 }
+
+#[test]
+#[ignore = "requires an accessible hardware GPU adapter"]
+fn hardware_checkpoint_reopens_asset_geometry() {
+    let temp = crate::tests::Temp::new();
+    let path = temp.0.join("checkpoint-asset.threex");
+    let reference = write_hierarchy_asset(
+        &path,
+        AssetId::from_bytes([95; 16]).unwrap(),
+        1,
+        &fixture(PAGES),
+        1 << 20,
+    )
+    .unwrap();
+    let original = document(reference);
+    let stale = original.asset_job_guard(1).unwrap();
+    let store = crate::DocumentStore::new(temp.0.join("document"));
+    store.save(&original).unwrap();
+
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("checkpoint asset verification"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let draw_root = |renderer: &mut Renderer, doc: &Document| {
+        let loaded = DiskSource.read(&path, doc.asset_job_guard(1).unwrap().reference(), 0);
+        let PageAdmission::Load(request) = renderer
+            .request_asset_page(doc, 1, loaded.manifest.unwrap(), 0)
+            .unwrap()
+        else {
+            panic!("root must be loaded into the fresh renderer")
+        };
+        renderer
+            .complete_asset_page(doc, request, loaded.page)
+            .unwrap();
+        assert_eq!(renderer.asset_page_status().resident_pages, 1);
+        image(renderer, doc, &target)
+    };
+    let mut renderer = Renderer::new(device.clone(), queue.clone(), format);
+    let before = draw_root(&mut renderer, &original);
+    assert!(
+        before
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel != &before[..4])
+    );
+    drop(renderer);
+    drop(original);
+
+    let recovered = store.load().unwrap().document;
+    assert_eq!(recovered.asset_job_guard(1).unwrap().reference(), reference);
+    assert!(!recovered.accepts_asset_result(&stale, reference));
+    let mut renderer = Renderer::new(device.clone(), queue, format);
+    assert_eq!(draw_root(&mut renderer, &recovered), before);
+    assert!(pollster::block_on(device.pop_error_scope()).is_none());
+}

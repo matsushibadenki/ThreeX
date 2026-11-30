@@ -7,7 +7,9 @@ const labels = {
 };
 
 /** Mount the jobs assigned to this WebviewWindow. Returns a polling cleanup function. */
-export async function mountNativeAssetJobs({ root, invoke, locale = 'en', registration = false }) {
+export async function mountNativeAssetJobs({
+  root, invoke, locale = 'en', registration = false, onRegistrationBusy,
+}) {
   const text = labels[locale] ?? labels.en;
   const create = (tag, value = '') => {
     const element = root.ownerDocument.createElement(tag);
@@ -111,6 +113,7 @@ export async function mountNativeAssetJobs({ root, invoke, locale = 'en', regist
         toolbar.append(button);
         button.addEventListener('click', async () => {
           busy = true;
+          onRegistrationBusy?.(true);
           updateButtons();
           error.textContent = '';
           try {
@@ -122,6 +125,7 @@ export async function mountNativeAssetJobs({ root, invoke, locale = 'en', regist
             showError(failure);
           } finally {
             busy = false;
+            onRegistrationBusy?.(false);
             updateButtons();
           }
         });
@@ -138,4 +142,33 @@ export async function mountNativeAssetJobs({ root, invoke, locale = 'en', regist
     for (const binding of jobs.values()) binding.dispose();
     jobs.clear();
   };
+}
+
+/** Presents the same Rust-owned jobs from the workspace or its floating window. */
+export async function mountDockableNativeAssetJobs({
+  root, invoke, panel, button, error, floating = false, locale = 'en', registration = false,
+}) {
+  const {mountWorkspacePanel} = await import('./native-workspace-panel.js');
+  let dispose;
+  const mount = async () => {
+    button.disabled = true;
+    try {
+      dispose = await mountNativeAssetJobs({
+        root, invoke, locale, registration,
+        onRegistrationBusy: busy => { button.disabled = busy; },
+      });
+    } finally {
+      button.disabled = false;
+    }
+  };
+  const unmount = () => {
+    dispose?.();
+    dispose = undefined;
+    root.replaceChildren();
+  };
+  await mountWorkspacePanel({
+    invoke, panel, button, content: root, error, floating, locale,
+    onDock: mount, onFloat: unmount,
+  });
+  if (!root.hidden) await mount();
 }

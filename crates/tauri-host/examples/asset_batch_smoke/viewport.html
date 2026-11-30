@@ -6,6 +6,11 @@
 <button data-x="4.2">アセット B</button>
 <button id="clear">選択解除</button>
 <p id="status" role="status"></p>
+<aside id="job-panel" hidden>
+  <header><button id="job-placement" type="button"></button></header>
+  <div id="jobs"></div>
+  <p id="job-error" role="alert"></p>
+</aside>
 <script type="module">
   import {bindNativePicking} from './native-picking.js';
   const invoke = window.__TAURI_INTERNALS__.invoke;
@@ -19,5 +24,10 @@
   window.changeDialogSelection = (clear) => {
     document.querySelector(clear ? '#clear' : '[data-x="4.2"]').click();
   };
-  document.querySelector('[data-x="0.2"]').click();
+  document.querySelector(window.showDockedJobs ? '[data-x="4.2"]' : '[data-x="0.2"]').click();
+  if (window.showDockedJobs) {
+    document.getElementById('job-panel').hidden = false;
+    const {runDocking} = await import('./asset-jobs-docking.js');
+    await runDocking({root: document.getElementById('jobs'), invoke, floating: false});
+  }
 </script>

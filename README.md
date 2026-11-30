@@ -38,7 +38,9 @@ Batches are validated atomically; hierarchy cycles and missing parents are rejec
 
 Material RGB color changes and material replacement are tracked, including shared
 materials. Geometry is immutable; replacing mesh.geometry marks only that mesh dirty. Lighting/PBR, GPU culling, resource pools,
-asset loading and the complete native application UI/docking are not implemented.
+asset loading and the complete native application UI remain in development.
+The Tauri workspace example includes a Document inspector with docked and
+standalone WebviewWindow modes. [Run the example](docs/four/tauri-ipc.md#ワークスペースパネルworkspace-panels工作区面板).
 The Rust scene stores transforms and render attributes in SoA arrays, with a
 transactional changed-entity overlay and cached world matrices. Changes evaluate
 only the affected subtree. Color changes do not evaluate matrices. Cached packed
@@ -54,17 +56,32 @@ shrinking membership. Expired history, scene switching, buffer reallocation, and
 excessively fragmented changes require a full upload.
 Internal slots are reused but never exposed. Generation-tagged resource handles
 are not implemented; JS entity IDs still never reuse.
-Surface Lost/Outdated is retried once; GPU device loss recovery and large scene
-capacity checks are future work.
+Surface Lost/Outdated is retried once. After `renderer.deviceLost` becomes true,
+call `await renderer.recover()` to request a fresh WebGPU device and redraw the
+last live scene and camera. Concurrent recovery calls share the same attempt.
+Large scene capacity checks remain future work.
 
 ## Verification in this development environment
 
-Rust scene/transform/journal tests (16), WGSL validation (1), JS contract tests (4)
-and workspace Clippy with warnings denied passed. The Metal adapter was unavailable
-in the execution environment. The GPU integration test is explicitly ignored by
-default; run `cargo test -p threex-renderer -- --ignored` on a GPU-enabled host.
-WASM target installation failed and wasm-pack is unavailable, so browser compilation
-and rendered output are pending. Native `cargo check` does not check the wasm-only module.
+The opt-in Metal renderer suite passed all 20 tests, including the native
+pipeline and gather readback. Run it with
+`cargo test -p threex-renderer --lib -- --ignored --test-threads=1`.
+
+The browser demo was built for `wasm32-unknown-unknown` with the Rustup
+toolchain and wasm-bindgen 0.2.129. Chrome 158 (headless with `--enable-unsafe-webgpu`) on Apple Metal WebGPU displayed
+the Box, subdivided Plane, and subdivided Sphere. Rotate, canvas resize, and
+English, Japanese, and Simplified Chinese controls were verified.
+
+The same `WebGPURenderer({ canvas })` accepts an `OffscreenCanvas` in a
+dedicated worker. Transfer the canvas with `transferControlToOffscreen()` and
+include it in the worker message transfer list. Chrome Metal validation covered
+worker rotation and restoring a canvas after `GPUCanvasContext.unconfigure()`.
+
+Static glTF / GLB triangle geometry can be passed through the native hierarchy
+builder. In Rust, use `threex_storage::gltf_geometry::import_glb_geometry` for
+embedded GLB or `import_gltf_geometry` for JSON with caller-supplied buffers.
+The importer bakes node transforms and validates source and output limits.
+Material, texture and animation import remain separate work.
 
 ## Rust data access and performance
 

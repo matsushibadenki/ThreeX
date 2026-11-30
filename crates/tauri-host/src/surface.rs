@@ -1,5 +1,9 @@
 //! Trusted Rust lifecycle API. Native handles and GPU resources never enter JSON.
 use super::*;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use tauri::Manager;
 use threex_renderer::native::{
     FrameStatus, SurfaceBackend, SurfaceFailure, SurfaceHandle, SurfaceOp, SurfaceRequest,
@@ -37,6 +41,32 @@ pub(crate) fn frame_reply(
         state: state.into(),
     })
 }
+fn checked_surface(
+    ingress: &Ingress,
+    label: &str,
+    id: u64,
+) -> Result<Option<SurfaceHandle>, ErrorDto> {
+    if ingress.stopped {
+        return Err(ErrorDto::host("stopped", Locale::En));
+    }
+    let current = ingress
+        .grants
+        .get(label)
+        .ok_or_else(|| ErrorDto::host("forbidden", Locale::En))?
+        .surface;
+    if current.is_some_and(|handle| handle.id != id) {
+        return Err(ErrorDto::host("surface_stale", Locale::En));
+    }
+    if ingress
+        .grants
+        .iter()
+        .any(|(other, grant)| other != label && grant.surface.is_some_and(|handle| handle.id == id))
+    {
+        return Err(ErrorDto::host("forbidden", Locale::En));
+    }
+    Ok(current)
+}
+
 impl IpcHost {
     /// Trusted Rust file selection only. Queues bounded I/O, returns admission (not file bytes).
     pub async fn load_asset(
@@ -118,24 +148,7 @@ impl IpcHost {
             .ingress
             .lock()
             .map_err(|_| ErrorDto::host("stopped", Locale::En))?;
-        if ingress.stopped {
-            return Err(ErrorDto::host("stopped", Locale::En));
-        }
-        let grant = ingress
-            .grants
-            .get_mut(label)
-            .ok_or_else(|| ErrorDto::host("forbidden", Locale::En))?;
-        // Each registered window has its own stable native target identity.
-        if grant.surface.is_some_and(|old| old.id != id) {
-            return Err(ErrorDto::host("surface_stale", Locale::En));
-        }
-        if ingress
-            .grants
-            .iter()
-            .any(|(other, g)| other != label && g.surface.is_some_and(|h| h.id == id))
-        {
-            return Err(ErrorDto::host("forbidden", Locale::En));
-        }
+        checked_surface(&ingress, label, id)?;
         let progressive = backend.supports_interaction_quality();
         let handle = self
             .surfaces
@@ -164,45 +177,90 @@ impl IpcHost {
         window: Arc<tauri::WebviewWindow<R>>,
         id: u64,
     ) -> Result<SurfaceHandle, ErrorDto> {
-        {
+        let expected = {
             let ingress = self
                 .ingress
                 .lock()
                 .map_err(|_| ErrorDto::host("stopped", Locale::En))?;
-            if ingress.stopped {
-                return Err(ErrorDto::host("stopped", Locale::En));
-            }
-            if !ingress.grants.contains_key(label) {
-                return Err(ErrorDto::host("forbidden", Locale::En));
-            }
-        }
+            checked_surface(&ingress, label, id)?
+        };
         let app = window.app_handle().clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let native_window = window.clone();
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let track_destroyed = destroyed.clone();
+        let binding = Arc::new(OnceLock::<crate::redraw::RedrawHandle>::new());
+        let window_binding = binding.clone();
         app.run_on_main_thread(move || {
-            let result = (|| {
-                let size = native_window
-                    .inner_size()
-                    .map_err(|_| SurfaceFailure::Unavailable)?;
-                let instance = wgpu::Instance::default();
-                let surface = instance
-                    .create_surface(native_window)
-                    .map_err(|_| SurfaceFailure::Unavailable)?;
-                Ok((instance, surface, size))
-            })();
+            if native_window.inner_size().is_err() {
+                let _ = tx.send(Err(SurfaceFailure::Unavailable));
+                return;
+            }
+            native_window.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    track_destroyed.store(true, Ordering::Release);
+                }
+                if let Some(redraw) = window_binding.get() {
+                    let _ = redraw.window_event(event);
+                }
+            });
+            let instance = wgpu::Instance::default();
+            let result = instance
+                .create_surface(native_window)
+                .map(|surface| (instance, surface))
+                .map_err(|_| SurfaceFailure::Unavailable);
             let _ = tx.send(result);
         })
         .map_err(|_| ErrorDto::host("surface_unavailable", Locale::En))?;
-        let (instance, surface, size) = rx
+        let (instance, surface) = rx
             .await
             .map_err(|_| ErrorDto::host("stopped", Locale::En))?
             .map_err(|e| failure(e, Locale::En))?;
         let backend = WgpuSurface::prepare(&instance, surface)
             .await
             .map_err(|e| failure(e, Locale::En))?;
-        let handle = self.attach_surface(label, id, Box::new(backend), size.width, size.height)?;
-        self.bind_native_window(label, handle, &window)?;
-        Ok(handle)
+
+        let label = label.to_owned();
+        let ingress = self.ingress.clone();
+        let surfaces = self.surfaces.clone();
+        let scheduler = self.scheduler.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            if tx.is_closed() {
+                return;
+            }
+            let result = (|| {
+                if destroyed.load(Ordering::Acquire) {
+                    return Err(ErrorDto::host("surface_stale", Locale::En));
+                }
+                let size = window
+                    .inner_size()
+                    .map_err(|_| ErrorDto::host("surface_unavailable", Locale::En))?;
+                let size = (size.width, size.height);
+                let mut ingress = ingress
+                    .lock()
+                    .map_err(|_| ErrorDto::host("stopped", Locale::En))?;
+                if checked_surface(&ingress, &label, id)? != expected {
+                    return Err(ErrorDto::host("surface_stale", Locale::En));
+                }
+                let progressive = backend.supports_interaction_quality();
+                let redraw =
+                    scheduler.register_size_with(&label, size, size, progressive, || {
+                        let handle = surfaces
+                            .attach(id, Box::new(backend), size.0, size.1)
+                            .map_err(|error| failure(error, Locale::En))?;
+                        ingress.grants.get_mut(&label).unwrap().surface = Some(handle);
+                        Ok(handle)
+                    })?;
+                let handle = redraw.surface_handle();
+                let _ = binding.set(redraw);
+                Ok(handle)
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|_| ErrorDto::host("surface_unavailable", Locale::En))?;
+        rx.await
+            .map_err(|_| ErrorDto::host("stopped", Locale::En))?
     }
     /// Enqueue lifecycle/frame work in the same order as edits, retaining the caller's generation.
     pub fn try_surface_request(

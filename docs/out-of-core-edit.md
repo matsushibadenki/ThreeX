@@ -641,3 +641,15 @@ cargo run --offline -p threex-tauri-host --features native-gpu-smoke,asset-job-d
 After the second process kill, insert one ASCII space at the start of the header. Update the recorded size and recompute the checksum from the canonical header and original OBJ body. The independent jobs window resumes the same asset and destination within a 4 MiB working budget, preserving page one and processing pages 2–256.
 
 第二次强制终止后，在页头开头插入一个 ASCII 空格，更新记录大小，并用规范页头和原 OBJ 正文重算校验和。重启后，独立任务窗口以同一资产和输出位置继续，在 4 MiB 工作预算内保留第一页并处理第 2 至 256 页。
+
+### アセットジョブパネルのドッキング
+
+Tauriのセットアップで、フローティング用のラベルを `WorkspacePanels` に登録する。`bind_asset_batch_viewport` でビューポートの確定ピックをそのラベルに接続し、`bind_docked_asset_jobs` でワークスペースにも同じジョブ一覧の操作を許可する。ジョブID、選択、作業メモリ予算はRustホストが保持する。委譲の対象はジョブ一覧・操作・登録で、Document編集やピッキングの権限には影響しない。
+
+両方のWebViewで `mountDockableNativeAssetJobs` を使う。ワークスペース側は切り離し時に一覧のポーリングを停止し、復帰時にRustから最新の一覧と選択を取得する。
+
+```sh
+cargo run -p threex-tauri-host --features native-gpu-smoke,asset-job-dialog --example window_asset_batch -- --dock-jobs
+```
+
+検証では、ビューポートで選択したアセットの解析をドッキング状態から登録する。2ページ目の書き込みを一時的に待機させ、実行中の同じジョブID、処理済みページ数、アセットIDとrevisionを切り離し前・独立WebviewWindow・再ドッキング後で比較する。待機解除後は、同じジョブで全ページの完了を確認する。

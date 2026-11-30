@@ -50,7 +50,8 @@ page/node IDを255で切り詰めないため、Rustのpage引数・`PageRequest
 
 検証結果：Rust workspaceはdebug／releaseとも214 passed（core 75、renderer 44、storage 77、Tauri host 18）。JS 13 passed、Clippy all-targets／all-features、format、diff checkも通過。
 
-⭕️ [Pending] 実GPUの描画・亀裂／popping・GPU性能。native GPU pipeline testにはv2のpage到着・root-only budget・退避後のrenderを追加したが、Metal adapter NotFoundで開始できなかった。CPUのcut検証やWGSL検証を実画像の検証とは扱わない。
+🟢 [Done] Apple M4のMetalでv2のpage到着・root-only budget・退避後の描画を検証。
+⭕️ [Pending] 亀裂・poppingの画像評価と対象機種別のGPU性能。
 
 Universal-3Dのworld bounds／shearとRust所有境界を維持した。MuTracerのコード・shader・テストは流用せず、両参照ディレクトリへの依存を追加していない。
 

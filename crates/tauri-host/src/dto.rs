@@ -219,6 +219,11 @@ impl ErrorDto {
                 "描画面を利用できません",
                 "绘图表面不可用",
             ),
+            "panel_unavailable" => (
+                "Panel is unavailable",
+                "パネルを利用できません",
+                "面板不可用",
+            ),
             "device_lost" => (
                 "GPU device lost; reconnect the surface",
                 "GPU接続が失われました。描画面を再接続してください",
