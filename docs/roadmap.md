@@ -364,8 +364,11 @@ SSD／外部ストレージ、データhash、build設定、budget、cacheのcol
 - I/O：要求数、読込bytes、latency、取消・再要求、cache hit率、圧縮／展開bytes。
 - 操作性：初回の粗い表示までの時間、選択応答、camera移動時の停止、LOD穴・popping、idle復帰。
 
-⭕️ [Pending] 実機で初期目標30fps（約33.3ms/frame）を評価する。達成を保証せず、
-解像度・dataset・品質profileを固定して結果を判定する。60fpsはその後の追加目標。
+🟢 [Done] G08-EのMetalオフスクリーン試験で、I/Oと描画完了を含む各姿勢の処理時間を33.33 msと比較した（[計測結果](g08-benchmark.md)）。
+
+🟢 [Done] 独立Tauri WebviewWindow用に、同じ9姿勢でMetal描画とdrawableの提示時刻を計測する例を追加（[計測結果](g08-benchmark.md)）。
+🟢 [Done] 独立起動したTauriウインドウの短時間試験で、共有・固有シーン各180フレームをMetal実提示時刻で確認。両ケース30.00 fps（[計測結果](g08-benchmark.md)）。
+🟢 [Done] Metalの連続移動・停止用の計測モードを追加。固定姿勢ではDocumentを再利用し、インスタンス転送0バイトを検証する（[再現手順](g08-benchmark.md)）。
 ⭕️ [Pending] 少なくとも20分の連続camera移動と停止を含む試験で、熱による速度変化・memory pressure・
 品質の過剰な往復・無制限queue増加を確認する。空きメモリに応じたbudgetの具体値はこの測定から決める。
 ⭕️ [Pending] Metal adapterが利用できる環境でGPU readback／画像比較を行い、WASM／browserは別経路として検証する。

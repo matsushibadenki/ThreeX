@@ -209,3 +209,66 @@ cargo test --offline --release -p threex-storage --lib hardware_logical_scene_vi
 The benchmark queries the production spatial index and uses the native disk loader and Metal renderer. It verifies up to five visible tiles and records active metadata, reads, and GPU page residency.
 
 基准使用产品的实例空间索引、原生磁盘加载器和 Metal 渲染器，验证最多五个同时可见的瓦片，并记录活跃元数据、读取量和 GPU 页驻留量。
+
+### 30 fpsの処理時間基準 / 30 fps frame budget / 30 fps 帧预算
+
+```sh
+cargo test --offline --release -p threex-storage --lib hardware_logical_scene_frame_budget -- --ignored --nocapture
+```
+
+同じ9姿勢を各シーンで60周する。1周目はウォームアップとして分位数から除外し、最初の姿勢を別途記録する。2周目以降の531姿勢のp50・p95・p99・最大値と、30 fpsの時間予算（1,000 / 30 ms）を超えた件数を出力する。
+
+64×64、ルートLOD、GPUページプール上限60 KiB。各姿勢の計測は空間階層の問い合わせから、必要に応じたネイティブI/OとGPUページ登録、Metal描画、ピクセル読み戻し、検証までを含む。アセット生成は計測外。各姿勢を直列で完了まで待つため、この値は画面提示のFPSや製品ウインドウの長時間試験と区別する。閾値超過は件数として記録し、テストの合否は描画・リソース・I/Oの検証で判定する。
+
+Apple M4／Metal、releaseでの初回計測。分位数と超過数は各531姿勢から算出した。
+
+| シーン | 最初の姿勢 | p50 | p95 | p99 | 最大 | 33.33 ms超過 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 共有反復 | 7.925 ms | 1.359 ms | 2.615 ms | 3.847 ms | 4.159 ms | 0 / 531 |
+| 固有アセット | 1.933 ms | 1.709 ms | 2.287 ms | 15.111 ms | 27.895 ms | 0 / 531 |
+
+固有アセットは60周で1,923件のルート読み込みを処理し、同時I/O投入は最大5件、GPU常駐ピークは60 KiBだった。OSファイルキャッシュは制御していない。
+
+The benchmark reports deadline misses and frame-time percentiles for 531 measured poses per scene. Each sample includes visibility, required I/O, rendering, and blocking GPU readback on an offscreen target.
+
+每个场景记录 531 个姿态的时间分位数及超时次数。每个样本包含可见性判断、必要的 I/O、渲染与离屏 GPU 同步回读。
+
+### 独立ウインドウの画面提示 / On-screen window presentation / 独立窗口画面呈现
+
+```sh
+cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_g08_presentation -- --unique
+cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_g08_presentation -- --shared
+```
+
+独立したTauri `WebviewWindow` のコンテンツに専用のMetalレイヤーを接続し、製品の `WgpuSurface` からFIFOで直接提示する。計測用レイヤーはdrawable取得時にMetalの提示通知だけを追加する。G08-Eと同じ31ページのジオメトリ、9姿勢、最大5ページ・60 KiBのGPU予算を使う。I/Oスレッドは次の姿勢に必要なルートだけを先読みし、最大5ページを一時保持する。フレーム処理時間は先読み結果の待ち合わせから提示依頼までを計測する。
+
+各シーンは独立に起動し、18フレームのウォームアップ後に180フレームを測定した。正の `presentedTime` を実提示として集計し、全測定フレームの実提示、平均提示間隔とp95が33.33 ms＋0.10 ms以下であることを合格条件とした。[AppleのpresentedTimeリファレンス](https://developer.apple.com/documentation/metal/mtldrawable/presentedtime)
+
+Apple M4、内蔵Liquid Retina、640×480 drawable、debugでの結果。
+
+| シーン | 実提示 | 実提示FPS | 提示間隔 p95 | フレーム処理 p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 共有アセット | 180 / 180 | 30.00 | 33.339 ms | 0.766 ms |
+| 固有アセット | 180 / 180 | 30.00 | 33.338 ms | 1.500 ms |
+
+両ケースの提示間隔は最大33.339 msで、許容差込みの時間予算超過は0件だった。先行試行では提示時刻が0のdrawableが生じ、連続起動の固有シーンでは117 / 180に留まった。結果は独立起動の短時間試験を対象とし、長時間・連続切り替えの安定性は引き続き評価対象とする。
+
+Both independent launches displayed all 180 measured drawables at 30.00 FPS. The monitor measured Metal's actual presentation timestamps. Earlier combined runs intermittently returned zero timestamps.
+
+两种场景分别启动后，测量的180帧均成功呈现，实际帧率为30.00 FPS。测量使用Metal呈现时间戳。此前的连续运行中出现过呈现时间为零的情况。
+
+### 移動・停止の連続試験 / Sustained motion and pauses / 持续移动与暂停
+
+```sh
+THREEX_G08_STRESS_SECONDS=1200 cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_g08_presentation -- --unique
+```
+
+連続試験は9姿勢の経路を90フレーム進め、開始姿勢で60フレーム停止する。経路用Documentを起動時に構築し、可視タイル集合が同じ間は同一Documentを再利用する。カメラ停止中はRendererのインスタンス転送量が0であることを検証する。停止中も提示を続けて表示の安定性を観測する。オンデマンド描画のアイドル停止は別の試験で扱う。
+
+180サンプルごとに時間の分位数と提示欠落を出力する。前区間の最後の提示時刻を引き継ぎ、集計境界をまたぐ提示間隔も計測する。提示時刻が0の場合は欠落として数え、表示同期が働かない間も最大30回／秒を目安に試行する。終了時には姿勢変化の有無別の欠落数、ルート読込総数、先読みページとGPU常駐のピークを出力する。
+
+Apple M4のMetal、640×480、固有アセットの18.03秒試験では、ウォームアップ後の移動304フレームと静止219フレームをすべて提示した。3区間の実提示FPSは30.00、最大提示間隔は33.339 ms。停止時のインスタンス転送は0 B、先読みは最大5ページ、GPUページ常駐は最大60 KiBだった。20分の熱・メモリ圧力・品質制御の評価は保留。
+
+The sustained run alternates between camera motion and a fixed pose. It reuses the Document while stationary, reports presentation misses, and keeps one window of timing samples in memory.
+
+持续测试交替执行相机移动和固定视角。静止时复用 Document，统计呈现缺失，并仅在内存中保留一个窗口的计时样本。

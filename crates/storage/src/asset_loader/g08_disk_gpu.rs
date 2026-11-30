@@ -1,76 +1,14 @@
 use super::*;
 use crate::{asset_pages::read_meter, hierarchy_asset::write_hierarchy_asset};
 use std::time::Duration;
-use threex_core::{
-    AssetId, Document, DocumentId, asset_command,
-    cluster_builder::SimplifiedClusters,
-    lod_hierarchy::{LodHierarchy, LodNode},
-    simplify::{SimplifiedMesh, SimplifyStop},
-};
+use threex_core::{AssetId, Document, DocumentId, asset_command};
 use threex_renderer::{Renderer, asset_pages::PageAdmission, resource_handles::ResourcePool};
 
-const PAGES: usize = 31;
+#[path = "../../test_support/g08.rs"]
+mod fixture_support;
+use fixture_support::{TILE_ROUTE, fixture};
 
-fn fixture(pages: usize) -> SimplifiedClusters {
-    const TRIANGLES_PER_PAGE: usize = 256;
-    // Every split tiles its parent exactly. Build the hierarchy first, then
-    // tessellate each node independently to give each page a unique payload.
-    let mut regions = vec![[[-0.95, -0.8, 0.], [0.95, -0.8, 0.], [0., 0.9, 0.]]];
-    let split = |[a, b, c]: [[f32; 3]; 3]| {
-        let midpoint = std::array::from_fn(|axis| (a[axis] + b[axis]) * 0.5);
-        [[a, midpoint, c], [midpoint, b, c]]
-    };
-    let mut nodes = Vec::new();
-    let mut vertices = Vec::new();
-    let mut meshes = Vec::new();
-    for id in 0..pages {
-        let region = regions[id];
-        let children = if 2 * id + 1 < pages {
-            regions.extend(split(region));
-            vec![2 * id + 1, 2 * id + 2]
-        } else {
-            vec![]
-        };
-        nodes.push(LodNode {
-            bounds: std::array::from_fn(|lane| {
-                let axis = lane % 3;
-                let coordinates = region.map(|vertex| vertex[axis]);
-                if lane < 3 {
-                    coordinates.into_iter().reduce(f32::min).unwrap()
-                } else {
-                    coordinates.into_iter().reduce(f32::max).unwrap()
-                }
-            }),
-            error: if children.is_empty() { 0. } else { 1. },
-            page: id as u32,
-            children,
-        });
-        let mut tiles = vec![region];
-        while tiles.len() < TRIANGLES_PER_PAGE {
-            tiles = tiles.into_iter().flat_map(split).collect();
-        }
-        let triangles = tiles
-            .into_iter()
-            .map(|tile| {
-                let first = vertices.len() as u32;
-                vertices.extend(tile);
-                [first, first + 1, first + 2]
-            })
-            .collect();
-        meshes.push(SimplifiedMesh {
-            triangles,
-            error: 0.,
-            vertex_remap: Default::default(),
-            attempts: 0,
-            stop: SimplifyStop::Target,
-        });
-    }
-    SimplifiedClusters {
-        vertices,
-        hierarchy: LodHierarchy::new(nodes, pages).unwrap(),
-        meshes,
-    }
-}
+const PAGES: usize = 31;
 
 struct MeteredDisk {
     started: mpsc::Sender<()>,
@@ -665,16 +603,22 @@ fn run_ssd_camera(cache_policy: &str, source: Arc<dyn PageSource>) {
 #[test]
 #[ignore = "G08-E requires an accessible hardware GPU adapter"]
 fn hardware_logical_scene_metadata_window() {
-    run_logical_scene(false);
+    run_logical_scene(0);
 }
 
 #[test]
 #[ignore = "G08-E requires an accessible hardware GPU adapter"]
 fn hardware_logical_scene_visible_tiles() {
-    run_logical_scene(true);
+    run_logical_scene(1);
 }
 
-fn run_logical_scene(multi_tile: bool) {
+#[test]
+#[ignore = "G08 frame budget requires an accessible hardware GPU adapter"]
+fn hardware_logical_scene_frame_budget() {
+    run_logical_scene(60);
+}
+
+fn run_logical_scene(repeats: usize) {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::time::Instant;
 
@@ -683,7 +627,7 @@ fn run_logical_scene(multi_tile: bool) {
     const SHARED_LOGICAL_TRIANGLES: u64 = 250_000;
     const UNIQUE_LOGICAL_TRIANGLES_PER_TILE: u64 = 5_000_000_000;
     const RECORD_BYTES: u64 = 56;
-    const PATH: [u64; 9] = [0, 1, 7, 16, 32, 63, 32, 7, 0];
+    const PATH: [u64; 9] = TILE_ROUTE;
 
     let temp = crate::tests::Temp::new();
     let instance = wgpu::Instance::default();
@@ -708,7 +652,7 @@ fn run_logical_scene(multi_tile: bool) {
         view_formats: &[],
     });
     println!("adapter={adapter_info:?} poses={}", PATH.len());
-    if !multi_tile {
+    if repeats == 0 {
         println!(
             "mode,logical_triangles,catalog_bytes,asset_files,asset_file_bytes,metadata_total_bytes,metadata_peak_bytes,metadata_read_bytes,catalog_read_bytes,root_read_bytes,gpu_resident_bytes,route_ms"
         );
@@ -762,14 +706,14 @@ fn run_logical_scene(multi_tile: bool) {
 
         let mut renderer = Renderer::new(device.clone(), queue.clone(), format);
         renderer.set_asset_page_budget(12_288, 1);
-        if multi_tile {
+        if repeats > 0 {
             visible_tiles(
                 &mut renderer,
                 &target,
                 catalog,
                 asset_path,
                 shared,
-                &PATH,
+                (&PATH, repeats),
                 metadata_total,
             );
             continue;
@@ -851,7 +795,7 @@ fn visible_tiles(
     mut catalog: std::fs::File,
     asset_path: impl Fn(u64) -> PathBuf,
     shared: bool,
-    route: &[u64],
+    (route, repeats): (&[u64], usize),
     metadata_total: u64,
 ) {
     use std::{
@@ -898,8 +842,10 @@ fn visible_tiles(
     let mut metadata_read = 0;
     let mut geometry_read = 0;
     let mut jobs = 0;
+    let mut frame_samples = Vec::with_capacity(route.len() * repeats);
     let start = Instant::now();
-    for &tile in route {
+    for &tile in route.iter().cycle().take(route.len() * repeats) {
+        let frame_start = Instant::now();
         let vp = camera(-2. * tile as f32 * 0.29, 0.29);
         let view = BoundsView::new(&vp, 64, 64).unwrap();
         let query = spatial.query_budget(Some(&view), VISITS);
@@ -1031,6 +977,7 @@ fn visible_tiles(
         assert_eq!(status.resident_pages, active.len());
         assert!(status.reserved_bytes <= u64::from(GPU_PAGES) * PAGE_BYTES);
         peak_gpu = peak_gpu.max(status.resident_bytes);
+        frame_samples.push(frame_start.elapsed().as_secs_f64() * 1000.);
     }
     if shared {
         assert_eq!(jobs, 1);
@@ -1043,4 +990,20 @@ fn visible_tiles(
     println!(
         "G08-E {mode}: tiles={peak_tiles} visits={peak_visits}/{VISITS} queue={peak_jobs}/{ASSET_LOAD_CAPACITY} metadata={peak_metadata}/{metadata_total} metadata_read={metadata_read} geometry_read={geometry_read} gpu={peak_gpu} root_jobs={jobs} route_ms={route_ms:.3}"
     );
+    if repeats > 1 {
+        const FRAME_LIMIT_MS: f64 = 1000. / 30.;
+        let cold_first_ms = frame_samples[0];
+        let samples = &mut frame_samples[route.len()..];
+        samples.sort_by(f64::total_cmp);
+        let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+        let over = samples.iter().filter(|&&ms| ms > FRAME_LIMIT_MS).count();
+        println!(
+            "G08 frame budget {mode}: frames={} cold_first_ms={cold_first_ms:.3} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} over_33_33ms={over}",
+            samples.len(),
+            percentile(50),
+            percentile(95),
+            percentile(99),
+            percentile(100),
+        );
+    }
 }

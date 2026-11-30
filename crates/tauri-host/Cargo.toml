@@ -35,3 +35,13 @@ required-features = ["native-gpu-smoke"]
 [[example]]
 name = "window_asset_batch"
 required-features = ["native-gpu-smoke"]
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+metal = "0.32"
+block = "0.1.6"
+objc = "0.2"
+core-graphics-types = "0.2"
+
+[[example]]
+name = "window_g08_presentation"
+required-features = ["native-gpu-smoke"]

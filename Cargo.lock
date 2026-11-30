@@ -3716,6 +3716,10 @@ dependencies = [
 name = "threex-tauri-host"
 version = "0.1.0"
 dependencies = [
+ "block",
+ "core-graphics-types",
+ "metal",
+ "objc",
  "serde",
  "serde_json",
  "tauri",
