@@ -185,3 +185,27 @@ Apple M4／Metal、release、各1走行。
 Both variants declare 320 billion logical triangles. The benchmark loads one selected asset manifest and renders one representative root mesh at a time. The unique variant uses 64 distinct on-disk assets. It measures the benchmark catalog and renderer page pool, with physical geometry tested separately.
 
 两个场景均声明 3,200 亿个逻辑三角形。每次只读取选中的资产清单并绘制一个代表性的根网格。独有场景使用 64 个不同的磁盘资产。本测试衡量基准目录和渲染器页池，实际规模的几何数据另行验证。
+
+### 複数タイルの可視判定とネイティブI/O / Multi-tile visibility and native I/O / 多瓦片可见性与原生 I/O
+
+```sh
+cargo test --offline --release -p threex-storage --lib hardware_logical_scene_visible_tiles -- --ignored --nocapture
+```
+
+同じ論理シーンの64タイルを製品の `SpatialIndex` に登録する。9姿勢で視錐台に入る最大5タイルを選別し、タイル配置から独立に計算した可視集合と照合する。新たに可視になったアセットはネイティブローダーで並行して読み、範囲外のアセットをRendererから解放する。ロード済みのルートを可視タイルのDocumentインスタンスに割り当て、描画した三角形数とMetalのピクセル読み戻しを確認する。
+
+| 9姿勢の実測 | 共有アセット反復 | 固有アセット |
+| --- | ---: | ---: |
+| 可視タイルのピーク | 5 | 5 |
+| 空間階層の訪問ピーク（上限32） | 25 | 25 |
+| 同時I/O投入ピーク（上限8） | 1 | 5 |
+| デコード済み階層メタデータのピーク | 3,984 B | 19,920 B |
+| 階層メタデータ読み込み | 2,800 B | 98,000 B |
+| ルートgeometry読み込み | 12,288 B | 430,080 B |
+| GPUページ常駐ピーク | 12,288 B | 61,440 B |
+
+固有64件の全メタデータは254,976 B相当。経路で同時に保持したのは最大5件分だった。試験側がタイルカタログとDocumentを組み立てる。空間階層、キュー、ディスクソースとRendererは製品実装を使う。論理三角形数、ページプールの計上量、物理データ量はそれぞれ異なる指標として扱う。
+
+The benchmark queries the production spatial index and uses the native disk loader and Metal renderer. It verifies up to five visible tiles and records active metadata, reads, and GPU page residency.
+
+基准使用产品的实例空间索引、原生磁盘加载器和 Metal 渲染器，验证最多五个同时可见的瓦片，并记录活跃元数据、读取量和 GPU 页驻留量。

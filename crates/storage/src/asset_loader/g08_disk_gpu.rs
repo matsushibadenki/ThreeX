@@ -665,6 +665,16 @@ fn run_ssd_camera(cache_policy: &str, source: Arc<dyn PageSource>) {
 #[test]
 #[ignore = "G08-E requires an accessible hardware GPU adapter"]
 fn hardware_logical_scene_metadata_window() {
+    run_logical_scene(false);
+}
+
+#[test]
+#[ignore = "G08-E requires an accessible hardware GPU adapter"]
+fn hardware_logical_scene_visible_tiles() {
+    run_logical_scene(true);
+}
+
+fn run_logical_scene(multi_tile: bool) {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::time::Instant;
 
@@ -698,9 +708,11 @@ fn hardware_logical_scene_metadata_window() {
         view_formats: &[],
     });
     println!("adapter={adapter_info:?} poses={}", PATH.len());
-    println!(
-        "mode,logical_triangles,catalog_bytes,asset_files,asset_file_bytes,metadata_total_bytes,metadata_peak_bytes,metadata_read_bytes,catalog_read_bytes,root_read_bytes,gpu_resident_bytes,route_ms"
-    );
+    if !multi_tile {
+        println!(
+            "mode,logical_triangles,catalog_bytes,asset_files,asset_file_bytes,metadata_total_bytes,metadata_peak_bytes,metadata_read_bytes,catalog_read_bytes,root_read_bytes,gpu_resident_bytes,route_ms"
+        );
+    }
     for shared in [true, false] {
         let mode = if shared { "shared" } else { "unique" };
         let asset_path = |tile| temp.0.join(format!("{mode}-{tile}.threex"));
@@ -750,6 +762,18 @@ fn hardware_logical_scene_metadata_window() {
 
         let mut renderer = Renderer::new(device.clone(), queue.clone(), format);
         renderer.set_asset_page_budget(12_288, 1);
+        if multi_tile {
+            visible_tiles(
+                &mut renderer,
+                &target,
+                catalog,
+                asset_path,
+                shared,
+                &PATH,
+                metadata_total,
+            );
+            continue;
+        }
         let mut current = None;
         let mut metadata_peak = 0;
         let mut metadata_read = 0;
@@ -819,4 +843,204 @@ fn hardware_logical_scene_metadata_window() {
         );
     }
     assert!(pollster::block_on(device.pop_error_scope()).is_none());
+}
+
+fn visible_tiles(
+    renderer: &mut Renderer,
+    target: &wgpu::Texture,
+    mut catalog: std::fs::File,
+    asset_path: impl Fn(u64) -> PathBuf,
+    shared: bool,
+    route: &[u64],
+    metadata_total: u64,
+) {
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Seek, SeekFrom},
+        time::Instant,
+    };
+    use threex_core::visibility::BoundsView;
+    use threex_renderer::spatial::SpatialIndex;
+
+    const GPU_PAGES: u32 = 5;
+    const PAGE_BYTES: u64 = 12_288;
+    const VISITS: usize = 32;
+    let mut spatial = SpatialIndex::default();
+    spatial.rebuild(
+        (0..64)
+            .map(|tile| {
+                let x = tile as f32 * 2.;
+                (tile, Some([x - 0.95, -0.8, 0., x + 0.95, 0.9, 0.]))
+            })
+            .collect(),
+    );
+    renderer.set_asset_page_budget(u64::from(GPU_PAGES) * PAGE_BYTES, GPU_PAGES);
+    let (tx, rx) = mpsc::sync_channel(ASSET_LOAD_CAPACITY as usize);
+    let (started, started_rx) = mpsc::channel();
+    let (reads, read_rx) = mpsc::channel();
+    let loader = Loader::new(
+        tx,
+        Arc::new(MeteredDisk {
+            started,
+            reads,
+            gate: Default::default(),
+        }),
+    )
+    .unwrap();
+    let mut tickets = ResourcePool::<()>::new(ASSET_LOAD_CAPACITY);
+    let timeout = Duration::from_secs(5);
+    let mut active = BTreeMap::<u64, (AssetRef, u64)>::new();
+    let mut peak_tiles = 0;
+    let mut peak_visits = 0;
+    let mut peak_jobs = 0;
+    let mut peak_metadata = 0;
+    let mut peak_gpu = 0;
+    let mut metadata_read = 0;
+    let mut geometry_read = 0;
+    let mut jobs = 0;
+    let start = Instant::now();
+    for &tile in route {
+        let vp = camera(-2. * tile as f32 * 0.29, 0.29);
+        let view = BoundsView::new(&vp, 64, 64).unwrap();
+        let query = spatial.query_budget(Some(&view), VISITS);
+        assert_eq!(query.deferred, 0);
+        // The equally spaced tiles have an independent flat visibility oracle.
+        let expected: std::collections::BTreeSet<_> = (0..64)
+            .filter(|&candidate| (i64::from(candidate) - tile as i64).abs() <= 2)
+            .collect();
+        assert_eq!(query.visible, expected);
+        peak_tiles = peak_tiles.max(query.visible.len());
+        peak_visits = peak_visits.max(query.visited);
+        let visible: std::collections::BTreeSet<_> = query
+            .visible
+            .iter()
+            .map(|&tile| if shared { 0 } else { u64::from(tile) })
+            .collect();
+        active.retain(|entry, (reference, _)| {
+            if visible.contains(entry) {
+                true
+            } else {
+                renderer.release_asset(*reference);
+                false
+            }
+        });
+        let mut pending = BTreeMap::new();
+        for &entry in &visible {
+            if active.contains_key(&entry) {
+                continue;
+            }
+            let mut record = [0; 56];
+            catalog
+                .seek(SeekFrom::Start(entry * record.len() as u64))
+                .unwrap();
+            catalog.read_exact(&mut record).unwrap();
+            let reference = AssetRef::new(
+                AssetId::from_bytes(record[..16].try_into().unwrap()).unwrap(),
+                u64::from_le_bytes(record[16..24].try_into().unwrap()),
+                record[24..].try_into().unwrap(),
+            )
+            .unwrap();
+            let ticket = tickets.reserve().unwrap();
+            loader
+                .submit(Task {
+                    priority: 0.,
+                    cancelled: false,
+                    ticket,
+                    path: asset_path(entry),
+                    reference,
+                    level: 0,
+                    manifest: None,
+                })
+                .unwrap();
+            pending.insert(ticket, (entry, reference));
+        }
+        peak_jobs = peak_jobs.max(pending.len());
+        assert!(pending.len() <= GPU_PAGES as usize);
+        let mut loaded = Vec::new();
+        while !pending.is_empty() {
+            let Envelope::Asset(result) = rx.recv_timeout(timeout).unwrap() else {
+                panic!()
+            };
+            let (entry, reference) = pending.remove(&result.ticket).unwrap();
+            assert!(tickets.release(result.ticket));
+            started_rx.recv_timeout(timeout).unwrap();
+            let (metadata, geometry) = read_rx.recv_timeout(timeout).unwrap();
+            metadata_read += metadata;
+            geometry_read += geometry;
+            jobs += 1;
+            let manifest = result.loaded.manifest.unwrap();
+            assert_eq!(manifest.reference(), reference);
+            active.insert(entry, (reference, manifest.decoded_bytes()));
+            loaded.push((entry, manifest, result.loaded.page.unwrap()));
+        }
+        let mut doc = Document::default();
+        doc.bind_document_id(DocumentId::from_bytes([94; 16]).unwrap())
+            .unwrap();
+        let mut commands = Vec::new();
+        for &tile in &query.visible {
+            let entity = tile + 1;
+            let mut create = [0u8; 64];
+            create[0] = 1;
+            create[4..8].copy_from_slice(&entity.to_le_bytes());
+            commands.extend(create);
+            let mut update = create;
+            update[0] = 2;
+            update[8..12].copy_from_slice(&(tile as f32 * 2.).to_le_bytes());
+            update[56] = 7;
+            for offset in [32, 36, 40, 44, 48, 52] {
+                update[offset..offset + 4].copy_from_slice(&1f32.to_le_bytes());
+            }
+            commands.extend(update);
+            let entry = if shared { 0 } else { u64::from(tile) };
+            commands.extend(asset_command(entity, Some(active[&entry].0)));
+        }
+        doc.commit(0, &commands).unwrap();
+        for (entry, manifest, page) in loaded {
+            let entity = if shared {
+                query.visible.first().unwrap() + 1
+            } else {
+                entry as u32 + 1
+            };
+            let PageAdmission::Load(request) = renderer
+                .request_asset_page(&doc, entity, manifest, 0)
+                .unwrap()
+            else {
+                panic!("new visible asset should require upload")
+            };
+            renderer
+                .complete_asset_page(&doc, request, Ok(page))
+                .unwrap();
+        }
+        peak_metadata = peak_metadata.max(active.values().map(|(_, bytes)| bytes).sum::<u64>());
+        assert_eq!(active.len(), visible.len());
+        let pixels = image_at(renderer, &doc, target, vp);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel != &pixels[..4])
+        );
+        let work = renderer.frame_work();
+        assert!(work.direct_draws + work.indirect_draws > 0);
+        assert_eq!(
+            renderer.view_draw_status().drawn.triangles,
+            256 * query.visible.len() as u64
+        );
+        let status = renderer.asset_page_status();
+        assert_eq!(status.resident_pages, active.len());
+        assert!(status.reserved_bytes <= u64::from(GPU_PAGES) * PAGE_BYTES);
+        peak_gpu = peak_gpu.max(status.resident_bytes);
+    }
+    if shared {
+        assert_eq!(jobs, 1);
+        assert_eq!(peak_metadata, metadata_total);
+    } else {
+        assert!(peak_metadata < metadata_total);
+    }
+    let route_ms = start.elapsed().as_secs_f64() * 1000.;
+    let mode = if shared { "shared" } else { "unique" };
+    println!(
+        "G08-E {mode}: tiles={peak_tiles} visits={peak_visits}/{VISITS} queue={peak_jobs}/{ASSET_LOAD_CAPACITY} metadata={peak_metadata}/{metadata_total} metadata_read={metadata_read} geometry_read={geometry_read} gpu={peak_gpu} root_jobs={jobs} route_ms={route_ms:.3}"
+    );
 }

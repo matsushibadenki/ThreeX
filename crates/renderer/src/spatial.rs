@@ -19,7 +19,7 @@ pub struct SpatialIndex {
     order: Vec<u32>,
     moved: BTreeSet<u32>,
 }
-pub(crate) struct SpatialQuery {
+pub struct SpatialQuery {
     pub visible: BTreeSet<u32>,
     pub visited: usize,
     pub deferred: usize,
@@ -202,11 +202,9 @@ impl SpatialIndex {
     pub(crate) fn query(&self, view: Option<&BoundsView>) -> SpatialQuery {
         self.query_budget(view, usize::MAX)
     }
-    pub(crate) fn query_budget(
-        &self,
-        view: Option<&BoundsView>,
-        max_visits: usize,
-    ) -> SpatialQuery {
+    /// Returns conservative frustum candidates, including unvisited leaves
+    /// when the traversal budget is exhausted.
+    pub fn query_budget(&self, view: Option<&BoundsView>, max_visits: usize) -> SpatialQuery {
         let mut q = SpatialQuery {
             visible: BTreeSet::new(),
             visited: 0,
