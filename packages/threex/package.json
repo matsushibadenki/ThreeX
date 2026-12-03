@@ -1,1 +1,12 @@
-{"name":"threex","version":"0.1.0","type":"module","exports":"./index.js"}
+{
+  "name": "threex",
+  "version": "0.1.0",
+  "type": "module",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  }
+}

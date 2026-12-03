@@ -8,15 +8,30 @@ use threex_tauri_host::{Access, HostConfig, IpcHost, PanelConfig, WindowGrant, W
 
 const PANEL: &str = "document-panel";
 
+#[path = "workspace_panels/selection.rs"]
+mod selection;
+
 struct Assets {
     smoke: bool,
+    selection_smoke: bool,
 }
 impl<R: Runtime> tauri::Assets<R> for Assets {
     fn get(&self, key: &AssetKey) -> Option<Cow<'_, [u8]>> {
         Some(Cow::Borrowed(match key.as_ref() {
             "/index.html" | "/panel.html" => include_bytes!("window_workspace_panels.html"),
+            "/saved-changes.js" => include_bytes!("workspace_panels/saved-changes.js"),
+            "/edit-proposal.js" => include_bytes!("workspace_panels/edit-proposal.js"),
             "/native-workspace-panel.js" => {
                 include_bytes!("../../../packages/threex/native-workspace-panel.js")
+            }
+            "/viewport.html" if self.selection_smoke => {
+                include_bytes!("workspace_panels/selection_viewport.html")
+            }
+            "/native-picking.js" if self.selection_smoke => {
+                include_bytes!("../../../packages/threex/native-picking.js")
+            }
+            "/smoke.js" if self.selection_smoke => {
+                include_bytes!("workspace_panels/selection-smoke.js")
             }
             "/smoke.js" if self.smoke => include_bytes!("workspace_panels/smoke.js"),
             _ => return None,
@@ -42,6 +57,25 @@ async fn panel_smoke(
     value: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
     match (webview.label(), action.as_str()) {
+        ("viewport", "ready") => state.0.lock().unwrap().push(serde_json::json!("viewport")),
+        ("main", "pick-first" | "pick-second" | "pick-miss" | "clear-selection") => {
+            let script = match action.as_str() {
+                "pick-first" => "document.querySelector('[data-x=\"0.2\"]').click()",
+                "pick-second" => "document.querySelector('[data-x=\"4.2\"]').click()",
+                "pick-miss" => "document.getElementById('miss').click()",
+                _ => "document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}))",
+            };
+            app.get_webview_window("viewport")
+                .ok_or("viewport missing")?
+                .eval(script)
+                .map_err(|e| e.to_string())?;
+        }
+        ("main", "selection-done") if app.get_webview_window("viewport").is_some() => {
+            println!(
+                "Wry: viewport picks reached the inspector; changed and cleared selections rejected old proposals"
+            );
+            app.exit(0);
+        }
         (PANEL, "report") => {
             let window = app.get_webview_window(PANEL).ok_or("panel missing")?;
             if window.label() != webview.window().label() || app.webview_windows().len() != 2 {
@@ -61,7 +95,7 @@ async fn panel_smoke(
         }
         ("main", "done") if app.get_webview_window(PANEL).is_none() => {
             println!(
-                "Wry: float, shared Document edits, dock, re-float, native close, and request replay passed"
+                "Wry: docking, shared edits, replay, saved comparisons, proposal review, stale rejection and undo passed"
             );
             app.exit(0);
         }
@@ -74,31 +108,45 @@ fn main() {
     let arg = std::env::args_os()
         .nth(1)
         .expect("provide a Document directory or --smoke");
-    let smoke = arg == "--smoke";
+    let selection_smoke = arg == "--selection-smoke";
+    let smoke = arg == "--smoke" || selection_smoke;
     let root = if smoke {
         std::env::temp_dir().join(format!("threex-workspace-panels-{}", std::process::id()))
     } else {
         PathBuf::from(arg)
     };
     std::fs::create_dir_all(&root).unwrap();
+    if selection_smoke {
+        selection::seed(&root);
+    }
 
+    let mut windows = vec![
+        WindowGrant {
+            label: "main".into(),
+            access: Access::Editor,
+        },
+        WindowGrant {
+            label: PANEL.into(),
+            access: Access::ReadOnly,
+        },
+    ];
+    if selection_smoke {
+        windows.push(WindowGrant {
+            label: "viewport".into(),
+            access: Access::ReadOnly,
+        });
+    }
     let host = tauri::async_runtime::block_on(IpcHost::open(
         root.clone(),
         HostConfig {
-            windows: vec![
-                WindowGrant {
-                    label: "main".into(),
-                    access: Access::Editor,
-                },
-                WindowGrant {
-                    label: PANEL.into(),
-                    access: Access::ReadOnly,
-                },
-            ],
+            windows,
             ..Default::default()
         },
     ))
     .unwrap();
+    if selection_smoke {
+        selection::connect(&host, &root);
+    }
     let routes = WorkspacePanels::new(
         "main",
         vec![PanelConfig {
@@ -136,21 +184,42 @@ fn main() {
             )
             .title("ThreeX")
             .inner_size(640., 420.)
+            .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
             .build()?;
+            if selection_smoke {
+                tauri::WebviewWindowBuilder::new(
+                    app,
+                    "viewport",
+                    tauri::WebviewUrl::App("viewport.html".into()),
+                )
+                .title("ThreeX Viewport")
+                .inner_size(320., 220.)
+                .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
+                .build()?;
+            }
             app.state::<WorkspacePanels>().restore(app.handle())?;
             if smoke {
                 let app = app.handle().clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(45));
+                    std::thread::sleep(Duration::from_secs(60));
                     eprintln!("workspace panel smoke timed out");
                     app.exit(1);
                 });
             }
             Ok(())
         })
-        .build(tauri::test::mock_context(Assets { smoke }))
+        .build(tauri::test::mock_context(Assets {
+            smoke,
+            selection_smoke,
+        }))
         .unwrap();
     let code = app.run_return(WorkspacePanels::on_run_event);
+    if selection_smoke && code == 0 {
+        let loaded = threex_storage::DocumentStore::new(&root).load().unwrap();
+        assert_eq!(loaded.document.revision(), 2);
+        assert!(loaded.document.scene().object(1).unwrap().visible);
+        assert!(!loaded.document.scene().object(2).unwrap().visible);
+    }
     if smoke {
         std::fs::remove_dir_all(root).unwrap();
     }

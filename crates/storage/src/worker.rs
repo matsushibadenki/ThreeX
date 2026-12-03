@@ -3,11 +3,15 @@ use crate::asset_loader::{
     ASSET_LOAD_CAPACITY, AssetLoadStatus, AssetLoaderStats, Completion, DiskSource, Loader,
     PageSource, Task,
 };
+use crate::edit_proposal::{
+    EditProposal, MAX_PROPOSAL_TARGETS, ObjectChange, ProposalError, ProposalInput,
+    ReviewedProposal, ViewportSelectionGuard,
+};
 use crate::scene_picking::{PickPoll, PickTicket, ScenePicker, SubmitPickError};
 use crate::texture_mips::{NativeMipBatch, NativeMipCompletion};
 use crate::{AutosaveDocument, DocumentStore, StorageError};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -16,11 +20,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use threex_core::{DocumentError, Object};
+use threex_core::{DocumentError, Object, SessionId, SessionStatus};
 use threex_renderer::native::{SurfaceHandle, SurfaceOp};
 use threex_renderer::streaming::RequestBudget;
 const ROOT_METADATA_CAPACITY: usize = 8;
 const MAX_COMMAND: usize = 256 * 1024;
+const MAX_PROPOSAL_SESSIONS: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerConfig {
     pub queue_capacity: usize,
@@ -64,6 +69,18 @@ pub enum WorkerAction {
         expected_revision: u64,
     },
     Protocol(crate::ProtocolRequest),
+    ReviewProposal {
+        session_id: SessionId,
+        base_revision: u64,
+        selection: BTreeSet<u32>,
+        edits: Vec<ProposalInput>,
+        viewport: Option<ViewportSelectionGuard>,
+    },
+    ApproveProposal {
+        session_id: SessionId,
+        token: SessionId,
+        viewport_required: bool,
+    },
     ActivateAssetRevision(Box<crate::AssetRevisionRequest>),
     CollectAssetRevisions,
     InspectSession {
@@ -122,6 +139,10 @@ pub enum WorkerCode {
     SessionClosed,
     SessionUnknown,
     UnsupportedProtocol,
+    ProposalUnavailable,
+    ProposalOutsideSelection,
+    ProposalEmpty,
+    ProposalSelectionChanged,
 }
 impl WorkerCode {
     /// Stable codes stay locale-independent; hosts may replace these default translations.
@@ -181,6 +202,26 @@ impl WorkerCode {
                 "文档版本已改变",
             ),
             Self::InvalidCommand => ("Invalid edit", "無効な編集です", "无效编辑"),
+            Self::ProposalUnavailable => (
+                "Preview the proposal again",
+                "編集提案をもう一度確認してください",
+                "请重新预览编辑提案",
+            ),
+            Self::ProposalOutsideSelection => (
+                "The proposal targets an object outside the selection",
+                "選択範囲外のオブジェクトが提案に含まれています",
+                "提案包含选择范围之外的对象",
+            ),
+            Self::ProposalEmpty => (
+                "The proposal contains no changes",
+                "提案に変更がありません",
+                "提案中没有更改",
+            ),
+            Self::ProposalSelectionChanged => (
+                "Viewport selection changed. Preview the proposal again.",
+                "ビューポートの選択が変わりました。提案をもう一度確認してください。",
+                "视口选择已更改。请重新预览提案。",
+            ),
             Self::HistoryCapacity => (
                 "Edit history limit exceeded",
                 "編集履歴の上限を超えています",
@@ -226,6 +267,11 @@ pub struct WorkerState {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkerOutcome {
+    ProposalReviewed {
+        token: SessionId,
+        revision: u64,
+        changes: Vec<ObjectChange>,
+    },
     CollectedAssets {
         report: crate::asset_gc::AssetGcReport,
         state: WorkerState,
@@ -342,6 +388,11 @@ impl WorkerClient {
             return reject(request, WorkerCode::CommandTooLarge);
         }
         if matches!(&request.action,WorkerAction::Protocol(r) if r.action.parts().2.len()>MAX_COMMAND)
+        {
+            return reject(request, WorkerCode::CommandTooLarge);
+        }
+        if matches!(&request.action, WorkerAction::ReviewProposal { selection, edits, .. }
+            if selection.len() > MAX_PROPOSAL_TARGETS || edits.len() > MAX_PROPOSAL_TARGETS)
         {
             return reject(request, WorkerCode::CommandTooLarge);
         }
@@ -476,6 +527,7 @@ impl JournalWorker {
                     asset_guards: BTreeMap::new(),
                     surfaces,
                     owner,
+                    proposals: BTreeMap::new(),
                     saved,
                     sync_groups: 0,
                     highest: 0,
@@ -596,6 +648,17 @@ struct ViewPicking {
     camera: Option<[u32; 16]>,
 }
 
+enum ProposalState {
+    Reviewed(ReviewedProposal),
+    Approved(crate::ProtocolRequest),
+}
+
+struct PendingProposal {
+    token: SessionId,
+    state: ProposalState,
+    viewport: Option<ViewportSelectionGuard>,
+}
+
 struct Service {
     picks: BTreeMap<u64, ViewPicking>,
     loader: Loader,
@@ -614,6 +677,7 @@ struct Service {
     render_stamp: Option<threex_core::SceneStamp>,
     surfaces: threex_renderer::native::NativeSurfaces,
     owner: AutosaveDocument,
+    proposals: BTreeMap<SessionId, PendingProposal>,
     mip_loader: mpsc::SyncSender<NativeMipBatch>,
     texture_root: std::path::PathBuf,
     mip_batches: usize,
@@ -626,6 +690,146 @@ struct Service {
     config: WorkerConfig,
 }
 impl Service {
+    fn check_proposal_viewport(
+        &self,
+        viewport: Option<&ViewportSelectionGuard>,
+    ) -> Result<(), WorkerFailure> {
+        if viewport
+            .is_some_and(|guard| !guard.is_current() || self.surfaces.size(guard.surface).is_err())
+        {
+            return Err(self.failure(WorkerCode::ProposalSelectionChanged));
+        }
+        Ok(())
+    }
+
+    fn review_proposal(
+        &mut self,
+        session: SessionId,
+        revision: u64,
+        selection: &BTreeSet<u32>,
+        edits: &[ProposalInput],
+        viewport: Option<&ViewportSelectionGuard>,
+    ) -> ResultValue {
+        let document = self.owner.document();
+        if matches!(
+            document.session_status(session),
+            Some(SessionStatus::Closed { .. })
+        ) {
+            return Err(self.failure(WorkerCode::SessionClosed));
+        }
+        // A failed re-review must invalidate the previous preview for this session.
+        self.proposals.remove(&session);
+        self.check_proposal_viewport(viewport)?;
+        self.proposals.retain(|id, _| {
+            !matches!(
+                document.session_status(*id),
+                Some(SessionStatus::Closed { .. })
+            )
+        });
+        if self.proposals.len() == MAX_PROPOSAL_SESSIONS {
+            return Err(self.failure(WorkerCode::SessionLimit));
+        }
+        let reviewed = EditProposal {
+            document_id: document.document_id().expect("persisted document identity"),
+            base_revision: revision,
+            edits: edits.iter().cloned().map(Into::into).collect(),
+        }
+        .review(document, selection)
+        .map_err(|error| match error {
+            ProposalError::WrongDocument => self.failure(WorkerCode::DocumentMismatch),
+            ProposalError::Empty => self.failure(WorkerCode::ProposalEmpty),
+            ProposalError::Limit => self.failure(WorkerCode::CommandTooLarge),
+            ProposalError::OutsideSelection(_) => {
+                self.failure(WorkerCode::ProposalOutsideSelection)
+            }
+            ProposalError::DuplicateTarget(_) | ProposalError::UnknownTarget(_) => {
+                self.failure(WorkerCode::InvalidCommand)
+            }
+            ProposalError::Edit(error) => self.storage_error(StorageError::Edit(error)),
+        })?;
+        let token = crate::new_session_id().map_err(|error| self.storage_error(error.into()))?;
+        let changes = reviewed.changes().to_vec();
+        self.proposals.insert(
+            session,
+            PendingProposal {
+                token,
+                state: ProposalState::Reviewed(reviewed),
+                viewport: viewport.cloned(),
+            },
+        );
+        Ok(WorkerOutcome::ProposalReviewed {
+            token,
+            revision,
+            changes,
+        })
+    }
+
+    fn approve_proposal(
+        &mut self,
+        session: SessionId,
+        token: SessionId,
+        viewport_required: bool,
+    ) -> ResultValue {
+        let Some(current) = self.proposals.get(&session) else {
+            return Err(self.failure(WorkerCode::ProposalUnavailable));
+        };
+        if current.token != token {
+            return Err(self.failure(WorkerCode::ProposalUnavailable));
+        }
+        let PendingProposal {
+            state, viewport, ..
+        } = self.proposals.remove(&session).expect("validated proposal");
+        let request = match state {
+            ProposalState::Approved(request) => request,
+            ProposalState::Reviewed(review) => {
+                let document = self.owner.document();
+                if review.base_revision() != document.revision() {
+                    return Err(self.failure(WorkerCode::RevisionConflict));
+                }
+                if matches!(
+                    document.session_status(session),
+                    Some(SessionStatus::Closed { .. })
+                ) {
+                    return Err(self.failure(WorkerCode::SessionClosed));
+                }
+                let sequence = document
+                    .session_sequence(session)
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| self.failure(WorkerCode::InvalidId))?;
+                review.approve(session, sequence)
+            }
+        };
+        // An existing receipt can be replayed after selection changes. An
+        // uncommitted write must still pass the selection check.
+        if self.owner.document().session_sequence(session).unwrap_or(0) < request.sequence {
+            if viewport_required && viewport.is_none() {
+                return Err(self.failure(WorkerCode::ProposalSelectionChanged));
+            }
+            self.check_proposal_viewport(viewport.as_ref())?;
+        }
+        let generation = self.owner.document().request_generation();
+        let result = self.owner.request(&request);
+        self.proposals.insert(
+            session,
+            PendingProposal {
+                token,
+                state: ProposalState::Approved(request),
+                viewport,
+            },
+        );
+        if self.owner.document().request_generation() != generation {
+            self.sync_groups += 1;
+        }
+        result
+            .map(|receipt| WorkerOutcome::Protocol {
+                revision: receipt.revision,
+                replayed: receipt.replayed,
+                state: self.state(),
+            })
+            .map_err(|error| self.storage_error(error))
+    }
+
     fn update_pick_view(&mut self, target: SurfaceHandle, camera: Option<[u32; 16]>) {
         if let Some(view) = self.picks.get_mut(&target.id)
             && view.target == target
@@ -1415,6 +1619,31 @@ impl Service {
             if self.replay(&message) {
                 continue;
             }
+            let proposal = match &message.request.action {
+                WorkerAction::ReviewProposal {
+                    session_id,
+                    base_revision,
+                    selection,
+                    edits,
+                    viewport,
+                } => Some(self.review_proposal(
+                    *session_id,
+                    *base_revision,
+                    selection,
+                    edits,
+                    viewport.as_ref(),
+                )),
+                WorkerAction::ApproveProposal {
+                    session_id,
+                    token,
+                    viewport_required,
+                } => Some(self.approve_proposal(*session_id, *token, *viewport_required)),
+                _ => None,
+            };
+            if let Some(result) = proposal {
+                self.finish(message, result);
+                continue;
+            }
             if matches!(message.request.action, WorkerAction::Commit { .. }) {
                 self.group(message, chunk);
                 continue;
@@ -1560,7 +1789,9 @@ impl Service {
                     object: self.owner.document().scene().object(*id),
                     state: self.state(),
                 }),
-                WorkerAction::Commit { .. } => unreachable!(),
+                WorkerAction::Commit { .. }
+                | WorkerAction::ReviewProposal { .. }
+                | WorkerAction::ApproveProposal { .. } => unreachable!(),
             }
             .map_err(|e| self.storage_error(e));
             self.finish(message, result);

@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use threex_storage::edit_proposal::{MAX_PROPOSAL_TARGETS, ObjectChange, ObjectEdit};
+use threex_storage::saved_changes::AttributeChange;
 use threex_storage::{ProtocolAction, WorkerCode, WorkerFailure, WorkerState};
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub enum Locale {
@@ -29,6 +32,33 @@ impl Locale {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
+    ProposalSelection {
+        document_id: String,
+        #[serde(default)]
+        locale: Locale,
+    },
+    ReviewProposal {
+        document_id: String,
+        base_revision: String,
+        #[serde(default, deserialize_with = "proposal_items")]
+        selection: Vec<u32>,
+        pick_token: Option<String>,
+        #[serde(deserialize_with = "proposal_items")]
+        edits: Vec<ObjectEdit>,
+        #[serde(default)]
+        locale: Locale,
+    },
+    ApproveProposal {
+        document_id: String,
+        token: String,
+        #[serde(default)]
+        locale: Locale,
+    },
+    SavedChanges {
+        document_id: String,
+        #[serde(default)]
+        locale: Locale,
+    },
     ClearPick {
         document_id: String,
         #[serde(default)]
@@ -126,30 +156,42 @@ pub enum EditAction {
     },
 }
 fn command_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-    struct Bytes;
-    impl<'de> serde::de::Visitor<'de> for Bytes {
-        type Value = Vec<u8>;
+    bounded_items::<_, _, { 256 * 1024 }>(d)
+}
+
+fn proposal_items<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    bounded_items::<_, _, MAX_PROPOSAL_TARGETS>(d)
+}
+
+fn bounded_items<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>, const MAX: usize>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    struct Items<T, const MAX: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const MAX: usize> serde::de::Visitor<'de> for Items<T, MAX> {
+        type Value = Vec<T>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("at most 262144 command bytes")
+            write!(f, "an array with at most {MAX} items")
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
             self,
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
-            if seq.size_hint().is_some_and(|n| n > 256 * 1024) {
-                return Err(serde::de::Error::custom("command limit"));
+            if seq.size_hint().is_some_and(|n| n > MAX) {
+                return Err(serde::de::Error::custom("array limit"));
             }
-            let mut b = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(256 * 1024));
-            while let Some(v) = seq.next_element::<u8>()? {
-                if b.len() == 256 * 1024 {
-                    return Err(serde::de::Error::custom("command limit"));
+            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(value) = seq.next_element()? {
+                if items.len() == MAX {
+                    return Err(serde::de::Error::custom("array limit"));
                 }
-                b.push(v);
+                items.push(value);
             }
-            Ok(b)
+            Ok(items)
         }
     }
-    d.deserialize_seq(Bytes)
+    d.deserialize_seq(Items::<T, MAX>(std::marker::PhantomData))
 }
 pub(crate) fn number(value: &str) -> Option<u64> {
     if value.len() > 20 || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -199,6 +241,16 @@ pub struct ErrorDto {
 impl ErrorDto {
     pub(crate) fn host(code: &str, locale: Locale) -> Self {
         let (en, ja, zh) = match code {
+            "proposal_selection_changed" => (
+                "Select an object again in the viewport and preview the proposal.",
+                "ビューポートで対象を選び直し、提案を確認してください。",
+                "请在视口中重新选择对象并预览提案。",
+            ),
+            "saved_changes_unavailable" => (
+                "Could not read the saved generations",
+                "保存世代を読み込めませんでした",
+                "无法读取保存的版本",
+            ),
             "surface_stale" => (
                 "Surface is detached or replaced",
                 "描画面は切断または再接続されています",
@@ -309,6 +361,10 @@ impl ErrorDto {
             SessionClosed => "session_closed",
             SessionUnknown => "session_unknown",
             UnsupportedProtocol => "unsupported_protocol",
+            ProposalUnavailable => "proposal_unavailable",
+            ProposalOutsideSelection => "proposal_outside_selection",
+            ProposalEmpty => "proposal_empty",
+            ProposalSelectionChanged => "proposal_selection_changed",
         };
         Self {
             code: code.into(),
@@ -316,9 +372,14 @@ impl ErrorDto {
             observed_revision: Some(failure.current_revision.to_string()),
             retry: match failure.code {
                 QueueFull | StorageFailure => RetryAdvice::SameRequest,
-                RevisionConflict | InvalidCommand | HistoryCapacity | NoHistory => {
-                    RetryAdvice::NewRequest
-                }
+                RevisionConflict
+                | InvalidCommand
+                | HistoryCapacity
+                | NoHistory
+                | ProposalUnavailable
+                | ProposalOutsideSelection
+                | ProposalEmpty
+                | ProposalSelectionChanged => RetryAdvice::NewRequest,
                 Expired | SequenceGap | RequestMismatch | JournalLimit | SessionClosed
                 | SessionUnknown => RetryAdvice::Resynchronize,
                 _ => RetryAdvice::None,
@@ -352,6 +413,18 @@ impl From<WorkerState> for StateDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcReply {
+    ProposalSelection {
+        linked: bool,
+        selection: Option<ProposalSelectionDto>,
+    },
+    ProposalReviewed {
+        token: String,
+        revision: String,
+        changes: Vec<ProposalChangeDto>,
+    },
+    SavedChanges {
+        changes: Option<Box<threex_storage::saved_changes::SavedChanges>>,
+    },
     AssetBatches {
         jobs: Vec<super::AssetBatchStatus>,
         selection: Option<String>,
@@ -398,6 +471,51 @@ pub enum IpcReply {
         version: u32,
         state: StateDto,
     },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProposalSelectionDto {
+    pub entity: u32,
+    pub token: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProposalChangeDto {
+    pub id: u32,
+    pub attributes: BTreeMap<&'static str, AttributeChange>,
+}
+
+impl From<ObjectChange> for ProposalChangeDto {
+    fn from(change: ObjectChange) -> Self {
+        let mut attributes = BTreeMap::new();
+        fn add<T: PartialEq + Serialize>(
+            attributes: &mut BTreeMap<&'static str, AttributeChange>,
+            name: &'static str,
+            before: T,
+            after: T,
+        ) {
+            if before != after {
+                attributes.insert(
+                    name,
+                    AttributeChange {
+                        before: serde_json::json!(before),
+                        after: serde_json::json!(after),
+                    },
+                );
+            }
+        }
+        let (before, after) = (change.before, change.after);
+        add(&mut attributes, "position", before.position, after.position);
+        add(&mut attributes, "rotation", before.rotation, after.rotation);
+        add(&mut attributes, "scale", before.scale, after.scale);
+        add(&mut attributes, "color", before.color, after.color);
+        add(&mut attributes, "visible", before.visible, after.visible);
+        Self {
+            id: change.target,
+            attributes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -523,42 +523,55 @@ fn apply_history_command(
     }
 }
 
-pub(crate) fn encode_textures(scene: &crate::texture_mips::TextureScene, out: &mut Vec<u8>) {
-    fn word(out: &mut Vec<u8>, value: usize) {
-        out.extend((value as u64).to_le_bytes());
-    }
-    word(out, scene.materials.len());
+fn encode_textures(scene: &crate::texture_mips::TextureScene, out: &mut Vec<u8>) {
+    write_texture_bytes(scene, |bytes| out.extend_from_slice(bytes));
+}
+
+/// Canonical checkpoint and content-hash payload, independent of host endianness.
+pub(crate) fn write_texture_bytes(
+    scene: &crate::texture_mips::TextureScene,
+    mut write: impl FnMut(&[u8]),
+) {
+    write(&(scene.materials.len() as u64).to_le_bytes());
     for material in &scene.materials {
-        out.extend(material.source);
-        out.extend(
-            material
-                .layout
-                .size(0)
-                .unwrap()
-                .into_iter()
-                .flat_map(u32::to_le_bytes),
-        );
-        word(out, material.layout.count());
+        write(&material.source);
+        for dimension in material.layout.size(0).unwrap() {
+            write(&dimension.to_le_bytes());
+        }
+        write(&(material.layout.count() as u64).to_le_bytes());
         for level in 0..material.layout.count() {
             let entry = material.layout.descriptor(level).unwrap();
-            out.extend(entry.offset.to_le_bytes());
-            out.extend(entry.hash);
+            write(&entry.offset.to_le_bytes());
+            write(&entry.hash);
         }
-        word(out, material.coarse.len());
-        out.extend(&material.coarse);
+        write(&(material.coarse.len() as u64).to_le_bytes());
+        write(&material.coarse);
     }
-    word(out, scene.meshes.len());
+    write(&(scene.meshes.len() as u64).to_le_bytes());
+    let mut buffer = [0u8; 128 * 20];
     for mesh in &scene.meshes {
-        word(out, mesh.material);
-        word(out, mesh.vertices.len());
-        word(out, mesh.indices.len());
-        for vertex in mesh.vertices.iter() {
-            for value in vertex.position.into_iter().chain(vertex.uv) {
-                out.extend((if value == 0. { 0. } else { value }).to_le_bytes());
-            }
+        for n in [mesh.material, mesh.vertices.len(), mesh.indices.len()] {
+            write(&(n as u64).to_le_bytes());
         }
+        for chunk in mesh.vertices.chunks(128) {
+            for (vertex, row) in chunk.iter().zip(buffer.chunks_exact_mut(20)) {
+                for (component, bytes) in vertex
+                    .position
+                    .into_iter()
+                    .chain(vertex.uv)
+                    .zip(row.chunks_exact_mut(4))
+                {
+                    let normalized = if component == 0.0 { 0.0 } else { component };
+                    bytes.copy_from_slice(&normalized.to_le_bytes());
+                }
+            }
+            write(&buffer[..chunk.len() * 20]);
+        }
+        #[cfg(target_endian = "little")]
+        write(bytemuck::cast_slice(&mesh.indices));
+        #[cfg(target_endian = "big")]
         for index in mesh.indices.iter() {
-            out.extend(index.to_le_bytes());
+            write(&index.to_le_bytes());
         }
     }
 }

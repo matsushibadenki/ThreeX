@@ -9,6 +9,7 @@ use threex_renderer::native::{
     FrameStatus, InteractionQuality, SurfaceHandle, SurfaceOp, SurfaceRequest,
 };
 
+const ANIMATION_INTERVAL: Duration = Duration::from_nanos(33_333_333);
 const REFINEMENT_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +33,7 @@ struct View {
     camera: [u32; 16],
     quality: Option<InteractionQuality>,
     refine_at: Option<Instant>,
+    animate_at: Option<Instant>,
     epoch: u64,
     retries: u8,
     deadline: Option<Instant>,
@@ -63,6 +65,25 @@ impl View {
             return None;
         }
         self.refine_at
+    }
+
+    fn animation_deadline(&self) -> Option<Instant> {
+        if self.closing
+            || self.suspended
+            || self.size.0 == 0
+            || self.size.1 == 0
+            || self.error.is_some()
+        {
+            return None;
+        }
+        self.animate_at
+    }
+
+    fn advance_animation(&mut self, now: Instant) {
+        if self.animation_deadline().is_some_and(|at| at <= now) {
+            self.animate_at = Some(now + ANIMATION_INTERVAL);
+            self.dirty = true;
+        }
     }
 
     fn advance_quality(&mut self, now: Instant) {
@@ -114,7 +135,10 @@ impl View {
     fn status(&self) -> RedrawStatus {
         RedrawStatus {
             busy: self.busy,
-            pending: self.op().is_some() || self.busy || self.refinement_deadline().is_some(),
+            pending: self.op().is_some()
+                || self.busy
+                || self.refinement_deadline().is_some()
+                || self.animation_deadline().is_some(),
             presented: self.presented,
             attempts: self.attempts,
             last_error: self.error.clone(),
@@ -226,7 +250,9 @@ impl Scheduler {
         desired: (u32, u32),
         progressive: bool,
     ) -> Result<RedrawHandle, ErrorDto> {
-        self.register_size_with(label, configured, desired, progressive, || Ok(handle))
+        self.register_size_with(label, configured, desired, progressive, false, || {
+            Ok(handle)
+        })
     }
 
     /// Reserve scheduler capacity before attempting to publish a native surface.
@@ -236,6 +262,7 @@ impl Scheduler {
         configured: (u32, u32),
         desired: (u32, u32),
         progressive: bool,
+        animated: bool,
         attach: impl FnOnce() -> Result<SurfaceHandle, ErrorDto>,
     ) -> Result<RedrawHandle, ErrorDto> {
         let mut state = self
@@ -272,6 +299,7 @@ impl Scheduler {
                     camera,
                     quality: progressive.then_some(InteractionQuality::Settled),
                     refine_at: None,
+                    animate_at: animated.then(|| Instant::now() + ANIMATION_INTERVAL),
                     epoch: 0,
                     retries: 0,
                     deadline: None,
@@ -476,6 +504,7 @@ impl Shared {
             let now = Instant::now();
             for view in state.views.values_mut() {
                 view.advance_quality(now);
+                view.advance_animation(now);
             }
             let mut candidates: Vec<_> = state
                 .views
@@ -511,9 +540,13 @@ impl Shared {
                 .views
                 .values()
                 .flat_map(|v| {
-                    [v.op().and(v.deadline), v.refinement_deadline()]
-                        .into_iter()
-                        .flatten()
+                    [
+                        v.op().and(v.deadline),
+                        v.refinement_deadline(),
+                        v.animation_deadline(),
+                    ]
+                    .into_iter()
+                    .flatten()
                 })
                 .min()
                 .map(|d| d.saturating_duration_since(now));

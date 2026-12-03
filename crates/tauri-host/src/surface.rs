@@ -154,6 +154,7 @@ impl IpcHost {
             .surfaces
             .attach(id, backend, width, height)
             .map_err(|e| failure(e, Locale::En))?;
+        ingress.viewport_picks.remove(label);
         ingress.grants.get_mut(label).unwrap().surface = Some(handle);
         self.scheduler
             .replacement(label, handle, (width, height), progressive);
@@ -176,6 +177,28 @@ impl IpcHost {
         label: &str,
         window: Arc<tauri::WebviewWindow<R>>,
         id: u64,
+    ) -> Result<SurfaceHandle, ErrorDto> {
+        self.attach_native_surface(label, window, id, None).await
+    }
+
+    /// Attach a looping glTF geometry preview to an authorized native viewport.
+    pub async fn attach_animated_native_window<R: Runtime>(
+        &self,
+        label: &str,
+        window: Arc<tauri::WebviewWindow<R>>,
+        id: u64,
+        playback: threex_storage::gltf_geometry::GltfAnimationPlayback,
+    ) -> Result<SurfaceHandle, ErrorDto> {
+        self.attach_native_surface(label, window, id, Some(playback))
+            .await
+    }
+
+    async fn attach_native_surface<R: Runtime>(
+        &self,
+        label: &str,
+        window: Arc<tauri::WebviewWindow<R>>,
+        id: u64,
+        playback: Option<threex_storage::gltf_geometry::GltfAnimationPlayback>,
     ) -> Result<SurfaceHandle, ErrorDto> {
         let expected = {
             let ingress = self
@@ -216,9 +239,24 @@ impl IpcHost {
             .await
             .map_err(|_| ErrorDto::host("stopped", Locale::En))?
             .map_err(|e| failure(e, Locale::En))?;
-        let backend = WgpuSurface::prepare(&instance, surface)
+        let mut backend = WgpuSurface::prepare(&instance, surface)
             .await
             .map_err(|e| failure(e, Locale::En))?;
+
+        let animated = if let Some(playback) = playback {
+            playback.attach(&mut backend).map_err(|error| {
+                use threex_storage::gltf_geometry::GltfGeometryError;
+                ErrorDto::host(
+                    match error {
+                        GltfGeometryError::Limit => "surface_capacity",
+                        _ => "invalid_request",
+                    },
+                    Locale::En,
+                )
+            })?
+        } else {
+            false
+        };
 
         let label = label.to_owned();
         let ingress = self.ingress.clone();
@@ -244,14 +282,21 @@ impl IpcHost {
                     return Err(ErrorDto::host("surface_stale", Locale::En));
                 }
                 let progressive = backend.supports_interaction_quality();
-                let redraw =
-                    scheduler.register_size_with(&label, size, size, progressive, || {
+                let redraw = scheduler.register_size_with(
+                    &label,
+                    size,
+                    size,
+                    progressive,
+                    animated,
+                    || {
                         let handle = surfaces
                             .attach(id, Box::new(backend), size.0, size.1)
                             .map_err(|error| failure(error, Locale::En))?;
+                        ingress.viewport_picks.remove(&label);
                         ingress.grants.get_mut(&label).unwrap().surface = Some(handle);
                         Ok(handle)
-                    })?;
+                    },
+                )?;
                 let handle = redraw.surface_handle();
                 let _ = binding.set(redraw);
                 Ok(handle)

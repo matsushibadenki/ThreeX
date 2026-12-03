@@ -32,6 +32,49 @@ const result = await invoke('document_ipc', { payload: request });
 同じsessionからの新規編集は呼出側で順序を直列化する。複数windowは別sessionとして競合revisionを検出する。
 Inspect、ContentHash、Session、Saveも同じcommandから指定できる。保存先はRustで固定し、IPCにpathはない。
 
+### Saved changes
+
+Documentインスペクターの「⇄」で直近2回の保存を比較する。「⤓」で編集ウインドウから保存できる。比較結果には両方の保存世代番号とDocument revisionを表示する。ジャーナルだけにある未保存の編集は、次の保存で比較対象に入る。
+
+Use the compare button in the docked or floating inspector to compare two saved checkpoints. The read-only panel can inspect the result. The editing window can also save. Expand an object ID to inspect its changed attributes and their previous and current values.
+
+在停靠或浮动的文档检查器中点击“⇄”可比较最近两次保存。展开对象 ID 可以查看属性的前后值。在编辑窗口中点击“⤓”即可保存。
+
+```sh
+cargo run --offline -p threex-storage --bin threex-saved-diff -- DOCUMENT_DIRECTORY
+cargo run --offline -p threex-storage --bin threex-saved-diff -- DOCUMENT_DIRECTORY 3 4
+```
+
+The CLI writes JSON. With no generation arguments, fewer than two retained saves produces `null`. Explicit generation numbers select the exact pair in the supplied order. A missing or corrupt requested generation returns an error. A normal save retains the newest checkpoint and its previous valid checkpoint.
+
+Counts cover all changed objects. Details cover the first 64 changed IDs in numeric order, with the remainder in `omitted_objects`. Asset bindings include persistent ID, decimal revision and content digest. UV materials and textured meshes are counted separately by slot, including changes within an existing slot. Live selection, playback state and request receipts are outside the comparison. The host decodes both checkpoints on a background thread and permits one comparison at a time per Document host.
+
+### Edit proposals
+
+編集権限のあるDocumentインスペクターで「編集提案」を開く。連動するビューポートで対象を選ぶと、そのIDが表示される。ビューポートが未接続のインスペクターでは、対象IDをカンマで区切って入力できる。提案のJSON配列を入力し、「⌕」で前後の値を確認してから「✓」で適用する。
+
+In an editable Document inspector, select an object in the linked viewport and paste a JSON array of proposed edits. An inspector without a linked viewport accepts a list of object IDs. Review the before and after values before applying the changes.
+
+在关联的视口中选择对象，并在可编辑的文档检查器中粘贴编辑提案的 JSON 数组。未关联视口时可以手动输入对象 ID。预览属性的前后值后应用更改。
+
+```json
+[
+  {"target": 42, "position": [2, 0, -1], "visible": true}
+]
+```
+
+`review_proposal` accepts `document_id`, `base_revision` and an `edits` array. A linked editor supplies `pick_token` from `proposal_selection`. Rust uses the confirmed hit and its Document revision to scope the review. An editor without a viewport supplies an explicit `selection` array. Each array accepts up to 256 entries. Supported edits are local position, XYZ rotation in radians, scale, RGB color and visibility.
+
+When a viewport is attached to the editor label, the host links it automatically. For separate authorized WebviewWindows, register the route in Rust with `IpcHost::bind_proposal_viewport(editor, viewport)`. An exact hit enables review. A new click, selection clear, or surface replacement invalidates the previous selection even if a pending pick later finishes. After the selection or Document revision changes, select the object again and review a fresh preview.
+
+`approve_proposal` accepts `document_id` and the token. The Document worker assigns the next sequence and applies its retained commands as one durable journal commit and one Undo entry. Retrying the approval token while it is retained uses the same protocol envelope. The worker retains the latest review per editor session in memory. After restart the committed Document is recovered and an old token requires a new preview.
+
+```sh
+cargo run --offline -p threex-tauri-host --features native-gpu-smoke --example window_workspace_panels -- --selection-smoke
+```
+
+The selection smoke runs native asynchronous ray picking against two fixture assets from a dedicated Wry viewport controller and drives the editor in another WebviewWindow. It verifies approval after reselecting and checks the recovered journal state.
+
 ## 認可
 
 - Rust設定に登録したラベルだけを許可。Editorは編集・保存・自分のsession照会、ReadOnlyは読取だけ。

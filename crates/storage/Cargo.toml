@@ -3,7 +3,15 @@ name = "threex-storage"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
-gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "extensions"] }
+meshopt = "=0.6.2"
+basisu = "=0.1.0"
+ruzstd = { version = "0.7.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytemuck.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["hdr", "jpeg", "png"] }
+half = "2.7.1"
 sha2 = "0.10.9"
 threex-core = { path = "../core" }
 threex-renderer = { path = "../renderer" }

@@ -60,11 +60,58 @@
 - 🟢 [Done] 階層LOD／streaming／indirect draws／Hi-ZをG03〜G06で導入。
 - 🔴 [Later] Forward+／render graph／PBR。
 - 🟢 [Done] 静的glTF／GLBの三角形をRustで読み込み、階層アセットとして生成・再読込する（[仕様](gltf-geometry.md)）。
-- 🔴 [Later] glTFのマテリアル・テクスチャ・アニメーション、Meshopt／KTX2、GPUアニメーションとパーティクル。
+- 🟢 [Done] 静的な不透明GLBのベースカラーとUVをDocument編集コマンドに変換。準備済みRGBA8 mipを既存のテクスチャ経路へ接続（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] 静的GLBの埋め込みPNG／JPEGをデコードし、ベースカラーのRGBA8 mipを生成してDocumentの詳細mipサイドカーへ格納（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] 静的JSON glTFの外部バッファとURI参照PNG／JPEGを呼び出し元から受け取り、GLBと同じmip生成・Document編集経路へ接続（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] GLBのノードアニメーションを指定時刻で評価し、階層アセット用の三角形に変換。移動・回転・スケールのSTEP／LINEAR／CUBICSPLINEに対応（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] 外部バッファを使うJSON glTFのアニメーション姿勢を、既存のGLBと同じ補間・モーフ・スキン処理で取り込む（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTFのモーフターゲット位置差分を階層ビルダー向けに適用。既定の重みとGLBの重みアニメーションに対応（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] モーフの位置差分と重みアニメーションでsparseアクセサーを読み込み、インデックス順序とバッファ範囲を検証（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTFのスキン姿勢を頂点位置に適用するCPUインポート。GLBアニメーションのサンプルと、頂点あたり最大8組・32関節の影響に対応（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTF／GLBのノード・モーフ・スキンをTauriのネイティブ描画面で連続再生するプレビュー。既存の描画スケジューラーで駆動しGPUメッシュを再利用（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTF／GLBの連続再生で不透明なベースカラーマテリアルとUVを表示。再生中はテクスチャとメッシュバッファを再利用（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTF／GLBアニメーションのmipを視点と変形後の描画範囲に応じて切り替え。既存の読み込み・常駐予算と粗いmipへのフォールバックを共有（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTF／GLBアニメーションで不透明なメタリック・ラフネス材質を表示。ベースカラーとメタリック・ラフネスの両テクスチャで視点依存mipを共有（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTF／GLBアニメーションでPBR法線マップを表示。UVとスケールを反映し、既存の視点依存mip予算を共有（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTF／GLBアニメーションのPBRにIBLを適用。事前フィルタリング済み環境マップを使い、メタリック・ラフネス、法線マップ、視点依存mip選択を維持（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] Radiance HDRパノラマから拡散・GGX鏡面環境マップとBRDF LUTをCPUで生成し、glTF／GLBアニメーションのIBLへ適用（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTF／GLBアニメーションのPBRでアルファマスクと半透明を描画。視点依存mip、法線マップ、メタリック・ラフネス、HDR IBLを共有（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTF／GLBアニメーションで、交差する半透明メッシュを Weighted Blended OIT で合成。不透明とMASKの深度を維持し、動的解像度の拡大前に合成（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] Meshopt圧縮glTF／GLBの連続再生。読み込み時に上限付きで展開し、以降のフレームで再利用（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] KTX2（KHR_texture_basisu）付きglTF／GLBの連続再生。ETC1S／UASTCを展開して既存の視点依存mipストリーミングに接続（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] スキン・モーフを使わないglTF／GLBアニメーションのノード変換をGPU化。頂点・索引を再利用し、変更されたワールド行列だけを送信（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] glTF／GLBアニメーションのスキン・モーフをGPUで頂点変形。ポーズ差分を送信し、予算やGPUの上限に達した場合はCPUで変形（[仕様](gltf-geometry.md)）。
+- 🟢 [Done] JSでシーンを共有する複数レンダラーが個別に差分を確認。送信準備後に到着した変更を次回の描画へ保持。
+- 🟢 [Done] JS→Rustの階層編集を差分化。同一シーンの親変更は1レコードで、参加・離脱は対象部分木だけを送る。未確認IDはレンダラーごとに65,536件まで保持し、超過時は次回に全体を照合する。2万メッシュの親変更は1,280,256→64バイト、CPU中央値は16.973→0.007 ms（Node 26.12.1、準備2回・計測11回、編集から送信確定まで。GPU時間は含まない）。[再現スクリプト](benchmarks/bridge-structure.mjs)
+- 🟢 [Done] GPUパーティクル。単一エミッターの弾道運動・寿命を頂点シェーダーで計算し、加算合成で描画する。Rust／ブラウザから粒子数・時刻を設定できる（[使用例](../README.md#gpu-particles)）。
 - 🟢 [Done] Chromeの専用Workerへ転送したOffscreenCanvasでWebGPU描画と回転を確認。
 - 🟢 [Done] Tauri 2のDocumentインスペクターを独立したWebviewWindowに切り離し、ワークスペースへ戻す。macOSの実Wryウインドウで再ドッキング、ネイティブの閉じる操作、未保存編集と再送重複排除の維持を確認（[接続と検証](four/tauri-ipc.md#ワークスペースパネルworkspace-panels工作区面板)）。
 - 🟢 [Done] WASMを実ビルドし、ChromeのMetal WebGPUで画面表示・回転・リサイズ・3言語を確認。
 - ⭕️ [Pending] Browserの長時間GPUプロファイル。
+
+## AI-assisted scene editing
+
+Three.js風のAPIを入口とし、大きなシーンの一部を編集・検証・復旧できることをThreeXの強みとする。生成AIの初期対象は、既存シーンの限定範囲に対する編集提案とする。Documentとjournalを使い、人の編集と同じ単位で適用・取り消しできるようにする。
+
+The initial use case is AI-assisted changes to a bounded selection in an existing scene, with review, undo, and recovery through the existing Document workflow.
+
+首个用例是在现有场景的选定范围内提出 AI 编辑建议，通过现有 Document 流程审阅、撤销和恢复。
+
+- 🟢 [Done] **編集提案のローカル契約**。Rust側で選択範囲、永続Document ID、基準revisionを検証し、既存オブジェクト最大256件の変換・色・可視性をプレビューする。承認した提案は一つのjournalトランザクションとして適用できる。
+- 🟢 [Done] **JavaScript APIの型定義**。パッケージからシーン、カメラ、レンダラー、ネイティブパネルの型を公開。ブラウザサンプルを `npm run check:types` で型検査する。
+- 🟢 [Done] 保存世代の差分要約。ドッキング／フローティングしたDocumentインスペクターから直近2回の保存を比較できる。全件の追加・変更・削除を集計し、安定したID順で最大64件の属性の前後値とasset revisionを返す。CLIでは世代を指定できる。[比較方法と対象範囲](four/tauri-ipc.md#saved-changes)
+- 🟢 [Done] UVシーンのcontent hash v3をストリーミングで計算。保存用エンコーダーと正規化を共有し、52万頂点でハッシュ計算中のヒープ確保・再確保が21回から0回になった。[計測条件と互換性](four/content-hash.md)
+- 🟢 [Done] Documentインスペクターでローカル編集提案を確認・承認。入力した対象IDと基準revisionをRust側で検証し、承認した内容を一つのjournalトランザクションとして適用する。macOSの実ウインドウで古い提案の拒否、再確認、適用、Undoを確認。[操作とIPC](four/tauri-ipc.md#edit-proposals)
+- 🟢 [Done] ビューポートの確定ピックを編集提案に連動。選択変更・解除・surfaceの置き換えで古い提案の承認を拒否し、確定済みの承認は再送時に元の結果を返す。独立したmacOSのTauriウインドウで選び直しと適用を確認。[操作とIPC](four/tauri-ipc.md#edit-proposals)
+- 🔴 [Later] 外部生成サービスへの接続、プロンプトからのシーン生成。生成物は通常の編集提案として扱い、content hashは同一性と再利用の判定に使う。
+- 🔴 [Later] 生成アセットの差分配信。既存のTHREEXAページ、LOD、asset revision、共有ページの再利用を測定し、追加の形式は表現できない要件が判明した時点で検討する。
+- 🟢 [Done] ローカルのブラウザ開発時リロード。`npm run dev`でJS・HTMLの変更を反映し、Rust・WGSLはWASM生成後にページを再読み込みする。ビルド失敗時は直前の生成物を配信する。
+- 🔴 [Later] 公開Playground。
+- 🟢 [Done] ブラウザの連続描画。`setAnimationLoop` で開始・停止し、サンプルでは停止後も操作やリサイズで描画できる。
+- 🔴 [Later] WebGL2対応は対象環境の要件が確定した時点で判断する。
+- 🔴 [Later] Gaussian SplattingとMeshのハイブリッド描画。独立した描画・常駐予算で小規模な試作を行う。
+
+ネイティブの連続再生用PBR、glTF／GLB読み込み、GPUカリング、パネルのドッキングは上記の実装済み項目を参照。Web向けAPIの対応範囲とネイティブの機能は個別に管理する。
 
 Historical CPU results are in benchmark-before.csv / benchmark-after.csv.
 Current SoA measurements are in benchmarks/soa-_.csv and benchmarks/soa-memory-_.json.

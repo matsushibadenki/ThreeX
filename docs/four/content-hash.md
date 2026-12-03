@@ -1,4 +1,4 @@
-> 現行はhash v3／保存形式v7。asset参照もcanonical入力に含む。[G01-B仕様](../assets.md)。
+> 現行はhash v3。checkpointは内容と保持する編集履歴に応じてv7〜v9を使う。[G01-B仕様](../assets.md)。
 
 # 意味内容hash v3
 
@@ -15,6 +15,7 @@ SHA-256への入力は以下の順序。数値はlittle endian。checkpointのby
 3. Object数（u64）。
 4. Object ID昇順に、まず従来の各60byte：ID（u32）、position／rotation／scale／colorの順の12個のf32、flags（u32）、parent ID（u32）。
 5. 各Objectの直後にasset有無u8。参照ありならAssetId16 bytes、revision u64 LE、期待内容hash32 bytes。
+6. UVマテリアルがある場合は ASCII `THREEX-TEXTURES`＋NUL、続いてcheckpointと同一のマテリアル・UVメッシュの正規バイト列。
 
 flagsはbit0＝visible、bit1＝mesh、bits2–3＝geometry（Box=0／Plane=1／Sphere=2）。
 bits4–12／13–21はcustom分割数。既定値は両fieldを0へ正規化し、bits22–31は0。
@@ -35,9 +36,11 @@ v3はasset参照fieldと有無markerを追加したため、assetなしでもv2�
 - 保存：`PreparedSave::capture`でcheckpointと同じ現在内容のhashを固定し、`SaveReceipt.content_hash`へ返す。
 - worker：`WorkerAction::InspectContentHash` → `WorkerOutcome::ContentHash { hash, state }`。明示的なread境界として実行し、queue順序に従う。
 
-workerの通常state／edit応答では毎回hashしない。計算はO(Object数)、追加の作業メモリは一定。
+workerの通常state／edit応答では毎回hashしない。計算量はObject数とUVシーンのデータ量に比例する。UV頂点は128頂点単位の2,560バイトの作業領域で正規化し、粗いmipは借用したスライスを直接ハッシュする。
 明示queryと保存captureは全Objectを走査する。差分Merkle hashやhash cacheは今回導入していない。
-checkpoint／journal formatは現在v7（hash導入時はv2）で、hashは保存receiptのメモリ上の情報。読込後は内容から再計算する。
+hashは保存receiptのメモリ上の情報。読込後は内容から再計算する。
+
+524,288頂点（頂点データ10 MiB）、3インデックス、1×1の粗いmipで、ウォームアップ後の `Document::content_hash()` 1回を計測した。Rustアロケータへの確保・再確保は21回から0回、最大の単一要求は20 MiBから0バイトになり、SHA-256は一致した。Document構築とcheckpoint自体の保存バッファはこの計測の対象外。
 
 **hash一致を編集鮮度・再送・保存の判定へ置換しない。**
 同じ内容にUndoしてもrevision／receipt metadataが変わり得るため、`SaveReceipt::is_current`、

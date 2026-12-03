@@ -12,6 +12,11 @@ mod geometry;
 pub use geometry::{GeometryKind, GeometrySpec};
 mod camera;
 pub use camera::{CameraError, Perspective};
+
+/// Invert a column-major projection or transform matrix.
+pub fn inverse_matrix(matrix: [[f32; 4]; 4]) -> Result<[[f32; 4]; 4], CameraError> {
+    camera::inverse(matrix)
+}
 mod content_hash;
 pub use content_hash::{CONTENT_HASH_VERSION, ContentHash};
 mod checkpoint;
@@ -20,7 +25,7 @@ mod document;
 mod request;
 pub use document::{
     CommitGroupBuilder, Document, DocumentError, DocumentSnapshot, PreparedGroup,
-    PreparedTransaction,
+    PreparedTransaction, object_update_command,
 };
 pub use request::{
     DocumentId, MAX_SESSION_RECORDS, PreparedRequest, PreparedRequestGroup, RequestCommit,

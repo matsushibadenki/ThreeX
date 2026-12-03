@@ -16,6 +16,7 @@ mod gather;
 pub mod geometry;
 mod gpu_timing;
 mod hiz;
+pub mod particles;
 #[cfg(test)]
 mod quantized_tests;
 mod render_scale;
@@ -97,6 +98,7 @@ pub struct FrameWork {
 }
 
 pub struct Renderer {
+    particles: Option<particles::Particles>,
     frame_work: FrameWork,
     document_textures: Option<textured_scene::DocumentTextures>,
     format: wgpu::TextureFormat,
@@ -270,6 +272,7 @@ impl Renderer {
         });
         Self {
             format,
+            particles: None,
             textured: None,
             document_textures: None,
             device,
@@ -846,6 +849,7 @@ impl Renderer {
             }
             None
         };
+        let output_size = (width, height);
         let color_target = scaled_view.as_ref().unwrap_or(target);
         let (width, height) = (draw_width, draw_height);
         let lod_policy = CpuLodPolicy {
@@ -856,6 +860,7 @@ impl Renderer {
         if let Some(layer) = &mut self.textured {
             layer.prepare(
                 &self.device,
+                &self.queue,
                 vp,
                 width,
                 height,
@@ -1361,6 +1366,13 @@ impl Renderer {
             .as_ref()
             .unwrap()
             .create_view(&Default::default());
+        let transparent = self.textured.as_mut().is_some_and(|layer| {
+            let active = layer.has_transparency();
+            layer
+                .transparency
+                .prepare(&self.device, [width, height], active);
+            active
+        });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("opaque"),
@@ -1382,7 +1394,7 @@ impl Renderer {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.),
-                        store: if build_hiz {
+                        store: if build_hiz || transparent {
                             wgpu::StoreOp::Store
                         } else {
                             wgpu::StoreOp::Discard
@@ -1467,7 +1479,11 @@ impl Renderer {
                 }
             }
             if let Some(layer) = &self.textured {
-                work.direct_draws += layer.draw(&mut pass, &self.bind);
+                work.direct_draws += layer.draw(&mut pass, &self.bind, false);
+            }
+            if let Some(particles) = &mut self.particles {
+                particles.draw(&self.queue, &mut pass, output_size);
+                work.direct_draws += 1;
             }
             self.hierarchy_last_visits = self.hierarchy_view_visits - remaining_visits;
             self.view_draw_stats = allowance.stats();
@@ -1485,6 +1501,14 @@ impl Renderer {
                     self.gpu_timing.as_ref(),
                 );
             hiz.remember(stamp, vp, viewport, depth_key, hiz_built);
+        }
+        if transparent {
+            let layer = self.textured.as_ref().unwrap();
+            {
+                let mut pass = layer.transparency.accumulate(&mut encoder, &depth);
+                work.direct_draws += layer.draw(&mut pass, &self.bind, true);
+            }
+            layer.transparency.composite(&mut encoder, color_target);
         }
         if scaled {
             self.render_scale.as_ref().unwrap().present(

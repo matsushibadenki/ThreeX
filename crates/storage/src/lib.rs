@@ -17,6 +17,8 @@ pub mod hierarchy_builder;
 pub use asset_loader::{
     ASSET_LOAD_CAPACITY, ASSET_LOAD_THREADS, AssetLoadStatus, AssetLoaderStats,
 };
+pub mod edit_proposal;
+pub mod saved_changes;
 mod identity;
 mod journal;
 mod protocol;

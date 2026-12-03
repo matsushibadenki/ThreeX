@@ -1,32 +1,64 @@
 # ThreeX
 
-Rust + WASM + wgpu prototype of the Three.js-compatible engine described in docs.
-This is an incremental rendering prototype, not the complete engine.
+ThreeX is a Rust and wgpu 3D engine for editing and rendering scenes incrementally.
+It provides a Three.js-style JavaScript API for the WebGPU preview and a Tauri
+editor with a Rust-owned Document, an autosave journal, and paged assets.
+The [roadmap](docs/roadmap.md#ai-assisted-scene-editing) prioritizes making generated
+scene changes inspectable, editable, and undoable through the same Document workflow.
 
 ## Run
 
-Install Rust's `wasm32-unknown-unknown` target and `wasm-pack`, then:
+Install Python 3.9+, Rust's `wasm32-unknown-unknown` target and `wasm-pack` (or the `wasm-bindgen` CLI version in Cargo.lock). Start the local preview with:
 
 ```sh
-npm run build:wasm
 npm run dev
 ```
 
-Open `http://localhost:8080/apps/examples/` in a browser with WebGPU enabled.
-The demo renders on resize or interaction; there is no idle animation loop.
+Open `http://127.0.0.1:8080/apps/examples/` in a browser with WebGPU enabled. The preview rebuilds WASM on startup and when Rust or WGSL changes. Each successful build reloads the page. Browser source edits also reload the example. A failed build logs diagnostics in the terminal and keeps the last successful bundle available. Use `npm run build:wasm` with wasm-pack to generate the standalone package.
+
+日本語：`npm run dev` でサンプルを開発できます。JS・HTMLの保存でページを再読み込みし、Rust・WGSLはWASMのビルド成功後に反映します。
+
+简体中文：运行 `npm run dev` 即可开发示例。保存 JS 或 HTML 后页面会自动刷新，Rust 或 WGSL 的更改在 WASM 构建成功后生效。
+
+The browser demo renders on resize or interaction. Play starts continuous rotation and Pause returns to on-demand rendering. The native glTF/GLB preview
+can play animation continuously through the native redraw scheduler.
 
 ```sh
 cargo test --offline
+npm ci
+npm run check:types
 npm test
 ```
+
+## GPU particles
+
+A renderer supports one additive emitter with up to 65,536 particles. Set the origin in world coordinates, the lifetime in seconds, the radius in output pixels, and the color in linear RGB. The Rust renderer exposes the same controls through `ParticleEmitter`, `set_particle_emitter`, and `set_particle_time`.
+
+```js
+renderer.setParticleEmitter({ count: 512, origin: [0, 0, 0], lifetime: 1.6, radius: 2.5 });
+let start;
+renderer.setAnimationLoop(time => {
+  start ??= time;
+  renderer.setParticleTime((time - start) / 1000);
+  renderer.render(scene, camera);
+});
+```
+
+Use `setAnimationLoop(null)` to pause and `setParticleEmitter(null)` to release the emitter. The shader evaluates absolute playback time, so a paused frame can be redrawn or a previous time revisited.
+
+日本語：位置はワールド座標、寿命と再生時刻は秒、半径は出力ピクセルで指定します。サンプルの再生ボタンで立方体と粒子が動き、一時停止後は表示を保持します。
+
+简体中文：位置使用世界坐标，寿命和播放时间以秒为单位，半径以输出像素为单位。示例中的播放按钮驱动立方体和粒子，暂停后保持当前画面。
 
 ## Implemented contract
 
 Scene, Group, Object3D, Mesh, BoxGeometry, PlaneGeometry, SphereGeometry, MeshBasicMaterial,
 PerspectiveCamera (rotation, parent TRS, zoom and world-space lookAt), WebGPURenderer.
 Transforms use XYZ Euler radians. Box dimensions are combined with object scale.
-Call `render()` after changing transforms or visibility. Structural changes reconcile
-entities; transform changes send only dirty objects. Runtime state and GPU buffers
+Call `render()` after editing the scene. Attaching or detaching a subtree sends only its
+members. Reparenting within a scene sends the moved root. Each renderer acknowledges
+its own updates and reconciles the whole scene on first use, scene switch or pending-ID overflow.
+Runtime state and GPU buffers
 live in Rust. Geometry is shared; cubes render in one instanced indexed draw.
 
 Binary records are 64 bytes, little endian: opcode u32, entity u32, twelve f32
@@ -37,8 +69,10 @@ Batches are validated atomically; hierarchy cycles and missing parents are rejec
 ## Current limits
 
 Material RGB color changes and material replacement are tracked, including shared
-materials. Geometry is immutable; replacing mesh.geometry marks only that mesh dirty. Lighting/PBR, GPU culling, resource pools,
-asset loading and the complete native application UI remain in development.
+materials. Geometry is immutable; replacing mesh.geometry marks only that mesh dirty.
+The browser facade exposes basic materials and primitive geometry. The native renderer
+also supports streamed geometry, GPU culling and animated glTF materials, as described
+in the [renderer roadmap](docs/roadmap.md).
 The Tauri workspace example includes a Document inspector with docked and
 standalone WebviewWindow modes. [Run the example](docs/four/tauri-ipc.md#ワークスペースパネルworkspace-panels工作区面板).
 The Rust scene stores transforms and render attributes in SoA arrays, with a
@@ -54,8 +88,8 @@ slices for queue writes; it does not compare or retain a full Instance snapshot.
 A bounded journal supports skipped updates and independent renderers, including
 shrinking membership. Expired history, scene switching, buffer reallocation, and
 excessively fragmented changes require a full upload.
-Internal slots are reused but never exposed. Generation-tagged resource handles
-are not implemented; JS entity IDs still never reuse.
+Internal slots are reused. JS entity IDs are stable, and native resource pools
+use [generation-tagged handles](docs/resource-handles.md).
 Surface Lost/Outdated is retried once. After `renderer.deviceLost` becomes true,
 call `await renderer.recover()` to request a fresh WebGPU device and redraw the
 last live scene and camera. Concurrent recovery calls share the same attempt.
@@ -81,7 +115,7 @@ Static glTF / GLB triangle geometry can be passed through the native hierarchy
 builder. In Rust, use `threex_storage::gltf_geometry::import_glb_geometry` for
 embedded GLB or `import_gltf_geometry` for JSON with caller-supplied buffers.
 The importer bakes node transforms and validates source and output limits.
-Material, texture and animation import remain separate work.
+For animated playback, textures and PBR materials, see the [native glTF import and playback API](docs/gltf-geometry.md).
 
 ## Rust data access and performance
 
@@ -116,8 +150,8 @@ cargo run --offline --release -p threex-core --example upload_bench
 The existing JS facade remains compatible. Optional Rust `Document` owns editing
 history above Scene, checks expected revisions, and supports bounded Undo/Redo
 with stable entity IDs. Renderers borrow `document.scene()`; windows do not own
-the document. Versioned persistence and recovery are available in `threex-storage`; Tauri host
-wiring remains future work. See [storage guarantees and tests](docs/four/persistence.md).
+the document. Versioned persistence and recovery are available in `threex-storage`.
+See [storage guarantees and tests](docs/four/persistence.md) and [Tauri host integration](docs/four/tauri-ipc.md).
 
 Adopted scope, three-language specifications and verification:
 [Four integration](docs/four/README.md). No external Four or Universal-3D path
@@ -128,7 +162,7 @@ Rust `threex_storage::AutosaveDocument` journals accepted commits, Undo and Redo
 automatically and recovers the last complete transaction from an interrupted or
 corrupt suffix. Use this owner for durable edits; standalone Document remains
 in-memory. See [autosave guarantees and API](docs/four/autosave-journal.md).
-Tauri/WASM host wiring is not implemented.
+The Tauri host submits edits to this owner through its Rust worker.
 
 Journal preparation now retains only changed objects and validates before IO.
 [Before/after CPU and sync measurements](docs/four/journal-staging-performance.md).
@@ -142,7 +176,7 @@ Groupの変更ID overlayと性能比較：[docs/four/group-prefix-performance.md
 Rust `threex_storage::JournalWorker` owns the document/journal on a dedicated
 thread. Window-independent clients submit bounded requests; compatible edits
 are grouped, and duplicate IDs return cached results within the live session.
-See [worker API and limits](docs/four/worker.md). Tauri/renderer wiring remains future work.
+See [worker API and limits](docs/four/worker.md).
 
 Durable `ProtocolRequest` uses persistent document/session identity and sequence
 receipts. Restart retries return the original revision without reapplying; expired

@@ -34,6 +34,40 @@ mod browser {
             self.device_lost.load(Ordering::Relaxed)
         }
 
+        pub fn set_particle_emitter(
+            &mut self,
+            count: u32,
+            origin: &[f32],
+            lifetime: f32,
+            radius: f32,
+            color: &[f32],
+        ) -> Result<(), JsValue> {
+            let emitter = if count == 0 {
+                None
+            } else {
+                Some(threex_renderer::particles::ParticleEmitter {
+                    count,
+                    lifetime,
+                    radius,
+                    origin: origin
+                        .try_into()
+                        .map_err(|_| JsValue::from_str("Expected particle origin"))?,
+                    color: color
+                        .try_into()
+                        .map_err(|_| JsValue::from_str("Expected particle color"))?,
+                })
+            };
+            self.renderer
+                .set_particle_emitter(emitter)
+                .map_err(JsValue::from_str)
+        }
+
+        pub fn set_particle_time(&mut self, seconds: f64) -> Result<(), JsValue> {
+            self.renderer
+                .set_particle_time(seconds)
+                .map_err(JsValue::from_str)
+        }
+
         pub fn render_camera(
             &mut self,
             commands: &[u8],

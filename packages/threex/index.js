@@ -11,14 +11,89 @@ export class Vector3 {
 export class Object3D {
  constructor(){if(nextId>0xffffffff)throw Error('Entity IDs exhausted');this.id=nextId++;this.children=[];this.parent=null;this._visible=true;this._disposed=false;const dirty=()=>this._mark();this.position=new Vector3(0,0,0,dirty);this.rotation=new Vector3(0,0,0,dirty);this.scale=new Vector3(1,1,1,dirty);}
  _root(){let n=this;while(n.parent)n=n.parent;return n;}
- _mark(){const r=this._root();if(r instanceof Scene)r._dirty.add(this);}
+ _mark(){const r=this._root();if(r instanceof Scene)r._markObject(this);}
  get visible(){return this._visible}set visible(v){this._visible=!!v;this._mark();}
- add(...objects){for(const o of objects){if(!(o instanceof Object3D)||o._disposed||this._disposed)throw Error('Invalid object');for(let p=this;p;p=p.parent)if(p===o)throw Error('Hierarchy cycle');if(o.parent)o.parent.remove(o);o.parent=this;this.children.push(o);const r=this._root();if(r instanceof Scene)r._structure++;}return this;}
- remove(...objects){for(const o of objects){const i=this.children.indexOf(o);if(i>=0){const r=this._root();this.children.splice(i,1);o.parent=null;if(r instanceof Scene)r._structure++;}}return this;}
+ add(...objects) {
+  for (const object of objects) {
+   if (!(object instanceof Object3D) || object._disposed || this._disposed) throw Error('Invalid object');
+   for (let p = this; p; p = p.parent) if (p === object) throw Error('Hierarchy cycle');
+   const previous = object.parent;
+   const source = previous?._root();
+   const destination = this._root();
+   if (previous) previous.children.splice(previous.children.indexOf(object), 1);
+   this.children.push(object);
+   object.parent = this;
+   if (source !== destination) {
+    if (source instanceof Scene) source._markSubtree(object, false);
+    if (destination instanceof Scene) destination._markSubtree(object, true);
+   } else if (destination instanceof Scene && previous !== this) {
+    destination._markObject(object);
+   }
+  }
+  return this;
+ }
+ remove(...objects) {
+  for (const object of objects) {
+   const index = this.children.indexOf(object);
+   if (index < 0) continue;
+   const source = this._root();
+   this.children.splice(index, 1);
+   object.parent = null;
+   if (source instanceof Scene) source._markSubtree(object, false);
+  }
+  return this;
+ }
  dispose(){if(this.parent)this.parent.remove(this);this._disposed=true;}
 }
 export class Group extends Object3D {}
-export class Scene extends Object3D {constructor(){super();this._dirty=new Set();this._structure=0;}}
+function visitSubtree(root, visit) {
+ const pending = [root];
+ while (pending.length) {
+  const object = pending.pop();
+  visit(object);
+  for (let i = object.children.length - 1; i >= 0; i--) pending.push(object.children[i]);
+ }
+}
+// Cap unacknowledged IDs even when a renderer stops drawing a frequently edited scene.
+const MAX_PENDING_OBJECTS = 65_536;
+export class Scene extends Object3D {
+ constructor() {
+  super();
+  this._revision = 0;
+  this._subscribers = new Set();
+ }
+
+ _subscribe() {
+  for (const ref of this._subscribers) {
+   if (!ref.deref()) this._subscribers.delete(ref);
+  }
+  const subscription = {updates: new Map(), fullRevision: 0};
+  const ref = new WeakRef(subscription);
+  this._subscribers.add(ref);
+  return {subscription, ref};
+ }
+
+ _markSubtree(root, present) {
+  if (this._subscribers.size) visitSubtree(root, object => this._markObject(object, present));
+ }
+
+ _markObject(object, present = true) {
+  this._revision++;
+  for (const ref of this._subscribers) {
+   const subscriber = ref.deref();
+   if (!subscriber) {
+    this._subscribers.delete(ref);
+    continue;
+   }
+   const {updates} = subscriber;
+   if (updates.size >= MAX_PENDING_OBJECTS && !updates.has(object.id)) {
+    updates.clear();
+    subscriber.fullRevision = this._revision;
+   }
+   updates.set(object.id, {object: present ? object : null, revision: this._revision});
+  }
+ }
+}
 function dimensions(values){if(values.some(x=>!Number.isFinite(x)||x<=0||!Number.isFinite(Math.fround(x))||Math.fround(x)===0))throw Error('Invalid geometry dimensions');return Object.freeze(values);}
 export class BoxGeometry {constructor(width=1,height=1,depth=1){this.dimensions=dimensions([width,height,depth]);Object.freeze(this);}get kind(){return 0;}}
 function segments(width,height,minWidth,minHeight){if(!Number.isInteger(width)||!Number.isInteger(height)||width<minWidth||height<minHeight||width>256||height>256)throw Error('Invalid geometry segments');return Object.freeze([width,height]);}
@@ -84,18 +159,100 @@ export class PerspectiveCamera extends Object3D {
  }
  lookAt(x,y,z){return cameraLookAt(this,x,y,z);}
 }
-// One binary batch per render. IDs never recycle, preventing stale entity reuse.
+// The Rust command ABI is a 64-byte little-endian record. Write into one final buffer.
+function encodeRecords(deleted, created, updated) {
+ const bytes = new Uint8Array(64 * (deleted.length + created.length + updated.length));
+ const view = new DataView(bytes.buffer);
+ let offset = 0;
+ function header(opcode, id) {
+  view.setUint32(offset, opcode, true);
+  view.setUint32(offset + 4, id, true);
+ }
+ for (const id of deleted) {
+  header(3, id);
+  offset += 64;
+ }
+ for (const object of created) {
+  header(1, object.id);
+  offset += 64;
+ }
+ for (const object of updated) {
+  const mesh = object instanceof Mesh;
+  const color = mesh ? object.material.color : 0xffffff;
+  if (!Number.isInteger(color) || color < 0 || color > 0xffffff) throw Error('Invalid RGB color');
+  header(2, object.id);
+  for (let i = 0; i < 3; i++) {
+   view.setFloat32(offset + 8 + 4*i, object.position._v[i], true);
+   view.setFloat32(offset + 20 + 4*i, object.rotation._v[i], true);
+   view.setFloat32(offset + 32 + 4*i, object.scale._v[i] * (mesh ? object.geometry.dimensions[i] : 1), true);
+  }
+  view.setFloat32(offset + 44, ((color >> 16) & 255) / 255, true);
+  view.setFloat32(offset + 48, ((color >> 8) & 255) / 255, true);
+  view.setFloat32(offset + 52, (color & 255) / 255, true);
+  view.setUint32(offset + 56, (object.visible ? 1 : 0) | (mesh ? 2 | geometryFlags(object.geometry) : 0), true);
+  view.setUint32(offset + 60, object.parent?.id ?? 0, true);
+  offset += 64;
+ }
+ return bytes;
+}
+
 export class CommandBridge {
- constructor(){this.known=new Map();this.scene=null;this.structure=-1;}
- encode(scene){if(!(scene instanceof Scene)||scene._disposed)throw Error('Expected live Scene');const records=[];const write=(op,o)=>{const b=new ArrayBuffer(64),v=new DataView(b);v.setUint32(0,op,true);v.setUint32(4,o.id,true);if(op===2){const dimensions=o instanceof Mesh?o.geometry.dimensions:[1,1,1];const color=o instanceof Mesh?o.material.color:0xffffff;if(!Number.isInteger(color)||color<0||color>0xffffff)throw Error('Invalid RGB color');const values=[...o.position._v,...o.rotation._v,...o.scale._v.map((x,i)=>x*dimensions[i]),((color>>16)&255)/255,((color>>8)&255)/255,(color&255)/255];values.forEach((x,i)=>v.setFloat32(8+i*4,x,true));v.setUint32(56,(o.visible?1:0)|(o instanceof Mesh?2|geometryFlags(o.geometry):0),true);v.setUint32(60,o.parent?.id??0,true);}records.push(new Uint8Array(b));};
- let active=this.known;const structural=this.scene!==scene||this.structure!==scene._structure;
- if(structural){active=new Map();const visit=o=>{active.set(o.id,o);for(const child of o.children)visit(child);};visit(scene);for(const [id,o]of this.known)if(!active.has(id))write(3,o);for(const [id,o]of active)if(!this.known.has(id))write(1,o);for(const o of active.values())write(2,o);}else{for(const o of scene._dirty)if(active.has(o.id))write(2,o);}
- const bytes=new Uint8Array(records.length*64);records.forEach((r,i)=>bytes.set(r,i*64));return {bytes,commit:()=>{this.known=active;this.scene=scene;this.structure=scene._structure;scene._dirty.clear();}};
+ #subscriptions = new WeakMap();
+ constructor() {
+  this.known = new Map();
+  this.scene = null;
+ }
+ encode(scene) {
+  if (!(scene instanceof Scene) || scene._disposed) throw Error('Expected live Scene');
+  let observer = this.#subscriptions.get(scene);
+  if (!observer) {
+   observer = scene._subscribe();
+   this.#subscriptions.set(scene, observer);
+  }
+  const {subscription} = observer;
+  const revision = scene._revision;
+  const deleted = [], created = [], updated = [];
+  if (scene !== this.scene || subscription.fullRevision) {
+   const active = new Set();
+   visitSubtree(scene, object => {
+    active.add(object.id);
+    if (!this.known.has(object.id)) created.push(object);
+    updated.push(object);
+   });
+   for (const id of this.known.keys()) if (!active.has(id)) deleted.push(id);
+  } else {
+   for (const [id, {object}] of subscription.updates) {
+    if (object) {
+     if (!this.known.has(id)) created.push(object);
+     updated.push(object);
+    } else if (this.known.has(id)) {
+     deleted.push(id);
+    }
+   }
+  }
+  const bytes = encodeRecords(deleted, created, updated);
+  return {bytes, commit: () => {
+   if (this.scene && this.scene !== scene) {
+    this.scene._subscribers.delete(this.#subscriptions.get(this.scene).ref);
+    this.#subscriptions.delete(this.scene);
+   }
+   this.scene = scene;
+   for (const id of deleted) this.known.delete(id);
+   for (const object of created) this.known.set(object.id, object);
+   if (subscription.fullRevision <= revision) subscription.fullRevision = 0;
+   for (const [id, change] of subscription.updates) {
+    if (change.revision <= revision) subscription.updates.delete(id);
+   }
+  }};
  }
 }
 export class WebGPURenderer {
  #initializing = null;
  #lastCamera = null;
+ #frame = null;
+ #animation = null;
+ #emitter = null;
+ #particleTime = 0;
 
  constructor({canvas} = {}) {
   this.domElement = canvas ?? document.createElement('canvas');
@@ -132,6 +289,10 @@ export class WebGPURenderer {
 
    const bridge = new CommandBridge();
    try {
+    if (this.#emitter) {
+     this.#configureParticles(candidate, this.#emitter);
+     candidate.set_particle_time(this.#particleTime);
+    }
     const scene = this.bridge.scene;
     if (scene && !scene._disposed) {
      this.domElement.width = width;
@@ -161,7 +322,48 @@ export class WebGPURenderer {
 
  async recover() { return this.init(); }
 
- setSize(width,height){if(!Number.isFinite(width)||!Number.isFinite(height)||width<1||height<1)throw Error('Invalid viewport');this.domElement.width=Math.floor(width);this.domElement.height=Math.floor(height);}
+ setSize(width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) {
+   throw Error('Invalid viewport');
+  }
+  width = Math.floor(width);
+  height = Math.floor(height);
+  if (this.domElement.width !== width) this.domElement.width = width;
+  if (this.domElement.height !== height) this.domElement.height = height;
+ }
+
+ #configureParticles(runtime, emitter) {
+  if (emitter === null) runtime.set_particle_emitter(0, [], 0, 0, []);
+  else runtime.set_particle_emitter(emitter.count, emitter.origin, emitter.lifetime, emitter.radius, emitter.color);
+ }
+
+ setParticleEmitter(options) {
+  if (options === null) {
+   if (this.runtime && this.#emitter) this.#configureParticles(this.runtime, null);
+   this.#emitter = null;
+   this.#particleTime = 0;
+   return;
+  }
+  const { count, origin = [0, 0, 0], lifetime = 2, radius = 3, color = [1, 0.5, 0.1] } = options;
+  if (!Number.isInteger(count) || count < 1 || count > 65536 ||
+      !Number.isFinite(lifetime) || lifetime < 0.001 || lifetime > 3600 ||
+      !Number.isFinite(radius) || radius < 0.25 || radius > 128 ||
+      !Array.isArray(origin) || origin.length !== 3 || !Array.from(origin).every(v => Number.isFinite(v) && Number.isFinite(Math.fround(v))) ||
+      !Array.isArray(color) || color.length !== 3 || !Array.from(color).every(v => Number.isFinite(v) && v >= 0 && v <= 1)) {
+   throw new RangeError('Invalid particle emitter');
+  }
+  const emitter = { count, origin: [...origin], lifetime, radius, color: [...color] };
+  if (this.runtime) this.#configureParticles(this.runtime, emitter);
+  this.#emitter = emitter;
+  this.#particleTime = 0;
+ }
+
+ setParticleTime(seconds) {
+  if (!this.#emitter) throw Error('No particle emitter');
+  if (!Number.isFinite(seconds) || seconds < 0) throw new RangeError('Invalid particle time');
+  this.runtime?.set_particle_time(seconds);
+  this.#particleTime = seconds;
+ }
 
  #draw(runtime, bridge, scene, camera) {
   if (!(camera instanceof PerspectiveCamera)) throw Error('Expected PerspectiveCamera');
@@ -178,7 +380,29 @@ export class WebGPURenderer {
   this.#lastCamera = camera;
  }
 
+ setAnimationLoop(callback) {
+  if (callback !== null && typeof callback !== 'function') {
+   throw new TypeError('Expected an animation callback or null');
+  }
+  if (this.#frame !== null) cancelAnimationFrame(this.#frame);
+  this.#frame = null;
+  this.#animation = null;
+  if (callback === null) return;
+
+  const tick = time => {
+   if (this.#animation !== tick) return;
+   this.#frame = null;
+   callback(time);
+   if (this.#animation === tick) this.#frame = requestAnimationFrame(tick);
+  };
+  this.#animation = tick;
+  this.#frame = requestAnimationFrame(tick);
+ }
+
  dispose() {
+  this.setAnimationLoop(null);
+  this.#emitter = null;
+  this.#particleTime = 0;
   if (this.#initializing) this.#initializing.cancelled = true;
   this.#lastCamera = null;
   this.runtime?.free();

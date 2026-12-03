@@ -1,1 +1,14 @@
-{"name":"threex-workspace","private":true,"type":"module","scripts":{"test":"node --test tests/compat/*.test.js","build:wasm":"wasm-pack build crates/wasm --target web --out-dir ../../packages/threex/wasm","dev":"python3 -m http.server 8080"}}
+{
+  "name": "threex-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/compat/*.test.js",
+    "build:wasm": "wasm-pack build crates/wasm --target web --out-dir ../../packages/threex/wasm",
+    "dev": "python3 scripts/dev_server.py",
+    "check:types": "tsc --noEmit --strict --allowJs --checkJs --module esnext --moduleResolution bundler --target es2022 apps/examples/main.js"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

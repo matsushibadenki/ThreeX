@@ -13,18 +13,52 @@
   dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0; padding: 10px; border-top: 1px solid GrayText; }
   dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   [role="alert"]:empty { display: none; }
+  #actions { display: flex; gap: 4px; padding: 0 10px 8px; }
+  #changes { padding: 8px 10px; border-top: 1px solid GrayText; overflow-wrap: anywhere; }
+  #changes p { margin: 4px 0; }
+  #changes summary { cursor: pointer; padding-block: 3px; }
+  #proposal { padding: 8px 10px; border-top: 1px solid GrayText; }
+  #proposal summary { cursor: pointer; }
+  #proposal-form { display: grid; gap: 4px; margin-top: 8px; }
+  #proposal-form input, #proposal-form textarea { box-sizing: border-box; width: 100%; font: inherit; }
+  #proposal-form textarea { resize: vertical; }
+  #proposal-preview { max-height: 12rem; overflow: auto; }
+  #proposal-preview dl { padding-inline: 0; }
+  #proposal-status:empty { display: none; }
 </style>
 <aside aria-labelledby="heading">
   <header><h1 id="heading"></h1><button id="placement" type="button"></button></header>
-  <dl id="document">
+  <div id="document"><dl>
     <dt></dt><dd id="identity"></dd>
     <dt></dt><dd id="revision"></dd>
     <dt></dt><dd id="objects"></dd>
   </dl>
+  <div id="actions"><button id="compare" type="button" disabled>⇄</button><button id="save" type="button" hidden>⤓</button></div>
+  <section id="changes" hidden></section>
+  <details id="proposal" hidden>
+    <summary id="proposal-title"></summary>
+    <form id="proposal-form">
+      <label for="proposal-selection"></label>
+      <input id="proposal-selection" type="text" maxlength="3072" required>
+      <output id="proposal-picked" aria-live="polite" hidden></output>
+      <label for="proposal-edits"></label>
+      <textarea id="proposal-edits" rows="3" maxlength="128000" spellcheck="false" required></textarea>
+      <div>
+        <button id="proposal-review" type="submit">⌕</button>
+        <button id="proposal-approve" type="button" disabled>✓</button>
+        <span id="proposal-help" tabindex="0">ⓘ</span>
+      </div>
+      <div id="proposal-preview" aria-live="polite"></div>
+      <output id="proposal-status" role="status"></output>
+    </form>
+  </details>
+  </div>
   <p role="alert"></p>
 </aside>
 <script type="module">
   import {mountWorkspacePanel} from './native-workspace-panel.js';
+  import {mountSavedChanges} from './saved-changes.js';
+  import {mountEditProposal} from './edit-proposal.js';
   const floating = location.pathname.endsWith('/panel.html');
   const language = navigator.language.toLowerCase();
   const locale = language.startsWith('ja') ? 'ja' : language.startsWith('zh') ? 'zh-CN' : 'en';
@@ -44,15 +78,25 @@
   const error = document.querySelector('[role="alert"]');
   const hello = await documentIpc({type: 'hello'});
   const document_id = hello.state.document_id;
-  const inspect = async () => {
-    const {state} = await documentIpc({type: 'inspect', document_id});
+  let displayedRevision = 0n;
+  const showState = state => {
+    const revision = BigInt(state.revision);
+    if (revision < displayedRevision) return;
+    displayedRevision = revision;
     for (const [id, field] of [['identity', 'document_id'], ['revision', 'revision'], ['objects', 'objects']]) {
       document.getElementById(id).textContent = state[field];
     }
+  };
+  const inspect = async () => {
+    const {state} = await documentIpc({type: 'inspect', document_id});
+    showState(state);
     return state;
   };
   await mountWorkspacePanel({invoke, panel: 'document-panel', button, content, error, floating, locale, onDock: inspect});
   await inspect();
+  mountSavedChanges({documentIpc, document_id, locale, editable: Boolean(hello.session_id), inspect, error});
+  if (hello.session_id) await mountEditProposal({documentIpc, documentId: document_id, locale, inspect, showState});
+  document.querySelector('#compare').disabled = false;
   window.addEventListener('focus', () => void inspect().catch(failure => error.textContent = failure.message));
   const smoke = await import('./smoke.js').catch(() => null);
   if (smoke) await smoke.run({invoke, documentIpc, floating, hello, inspect, button, content});

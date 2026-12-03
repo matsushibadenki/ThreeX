@@ -427,6 +427,11 @@ fn restore_record(id: u32, object: Object, asset_touched: bool) -> Vec<u8> {
     }
     bytes
 }
+/// Encode an update for an existing entity using the scene command protocol.
+pub fn object_update_command(id: u32, object: Object) -> [u8; 64] {
+    record(2, id, object)
+}
+
 pub(crate) fn record(op: u32, id: u32, o: Object) -> [u8; 64] {
     let mut b = [0; 64];
     for (at, value) in [(0, op), (4, id), (56, o.flags()), (60, o.parent)] {

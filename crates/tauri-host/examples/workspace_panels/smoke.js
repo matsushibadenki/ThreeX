@@ -23,6 +23,14 @@ export async function run({invoke, documentIpc, floating, hello, inspect, button
   try {
     if (floating) {
       assert(hello.session_id == null, 'floating inspector gained editor access');
+      assert(document.querySelector('#save').hidden, 'read-only inspector offers save');
+      assert(document.querySelector('#proposal').hidden, 'read-only inspector offers proposal approval');
+      if (initial.revision === '3') {
+        document.querySelector('#compare').click();
+        await until(() => document.querySelector('#changes summary')?.textContent.includes('#3'));
+        const {changes} = await documentIpc({type: 'saved_changes', document_id: initial.document_id});
+        assert(changes.objects.added === 1 && changes.to_revision === '3', 'incorrect floating comparison');
+      }
       const forbidden = await invoke('workspace_panel', {panel: 'document-panel', action: 'float'})
         .then(() => false, failure => failure.code === 'forbidden');
       assert(forbidden, 'floating inspector could open a panel');
@@ -67,6 +75,47 @@ export async function run({invoke, documentIpc, floating, hello, inspect, button
     button.click();
     await until(() => !content.hidden && !button.disabled);
     assert((await inspect()).revision === '2', 'workspace dock button lost the Document');
+    const save = document.querySelector('#save');
+    save.click();
+    await until(() => !save.disabled);
+    assert((await documentIpc(request('3', '2', 3))).revision === '3', 'third edit failed');
+    save.click();
+    await until(() => !save.disabled);
+    document.querySelector('#compare').click();
+    await until(() => document.querySelector('#changes summary')?.textContent.includes('#3'));
+    button.click();
+    await until(async () => (await report('reports')).length === 5 && !button.disabled);
+    button.click();
+    await until(() => !content.hidden && !button.disabled);
+    const proposal = document.getElementById('proposal');
+    const review = document.getElementById('proposal-review');
+    const approve = document.getElementById('proposal-approve');
+    const preview = document.getElementById('proposal-preview');
+    const draft = document.getElementById('proposal-edits');
+    assert(!proposal.hidden, 'editor proposal controls missing');
+    proposal.open = true;
+    document.getElementById('proposal-selection').value = '3';
+    draft.value = '[{"target":3,"position":[2,3,4],"visible":false}]';
+    review.click();
+    await until(() => !approve.disabled && preview.querySelector('strong')?.textContent === '#3');
+    assert((await inspect()).revision === '3', 'review modified the document');
+    assert(preview.textContent.includes('0, 0, 0 → 2, 3, 4'), 'preview lacks before/after values');
+    assert((await documentIpc(request('4', '3', 4))).revision === '4', 'intervening edit failed');
+    approve.click();
+    await until(() => !review.disabled);
+    assert(approve.disabled && !preview.textContent, 'stale proposal stayed actionable');
+    assert((await inspect()).revision === '4', 'stale proposal modified the document');
+
+    review.click();
+    await until(() => !approve.disabled);
+    approve.click();
+    await until(() => !review.disabled && content.querySelector('#revision').textContent === '5');
+    assert(!draft.value && !preview.textContent, 'applied proposal remained active');
+    const undo = {
+      type: 'edit', document_id: initial.document_id, session_id: hello.session_id, sequence: '6',
+      action: {type: 'undo', expected_revision: '5'},
+    };
+    assert((await documentIpc(undo)).revision === '6', 'approved proposal was not undoable');
     await report('done');
   } catch (error) {
     await report('fail', String(error));

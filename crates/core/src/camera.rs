@@ -101,7 +101,7 @@ impl Perspective {
         Ok(result)
     }
 }
-fn inverse(m: [[f32; 4]; 4]) -> Result<[[f32; 4]; 4], CameraError> {
+pub(crate) fn inverse(m: [[f32; 4]; 4]) -> Result<[[f32; 4]; 4], CameraError> {
     // f64 elimination avoids overflowing intermediate cofactors for otherwise valid f32 poses.
     let mut a = [[0f64; 8]; 4];
     for r in 0..4 {

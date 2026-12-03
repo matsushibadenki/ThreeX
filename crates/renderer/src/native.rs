@@ -624,10 +624,14 @@ impl NativeSurfaces {
         Ok(())
     }
 }
+type FrameUpdate =
+    Box<dyn FnMut(&mut Renderer, std::time::Instant) -> Result<(), AcquireFailure> + Send>;
+
 /// Actual wgpu native surface. Surface creation stays with the native event-loop caller.
 pub struct WgpuSurface {
     surface: wgpu::Surface<'static>,
     renderer: Renderer,
+    frame_update: Option<FrameUpdate>,
     config: wgpu::SurfaceConfiguration,
     lost: Arc<AtomicBool>,
     fault: Arc<AtomicU8>,
@@ -652,6 +656,16 @@ impl WgpuSurface {
     /// Trusted Rust configuration and diagnostics for this surface's renderer.
     pub fn renderer_mut(&mut self) -> &mut Renderer {
         &mut self.renderer
+    }
+
+    /// Update transient renderer resources before a native frame is drawn.
+    pub fn set_frame_update(
+        &mut self,
+        update: impl FnMut(&mut Renderer, std::time::Instant) -> Result<(), AcquireFailure>
+        + Send
+        + 'static,
+    ) {
+        self.frame_update = Some(Box::new(update));
     }
 
     pub fn set_gpu_timing(&mut self, enabled: bool) -> bool {
@@ -739,6 +753,7 @@ impl WgpuSurface {
         Ok(Self {
             surface,
             renderer,
+            frame_update: None,
             lost,
             fault,
             config: wgpu::SurfaceConfiguration {
@@ -938,6 +953,9 @@ impl WgpuSurface {
         })?;
         if let Some(power) = &mut self.renderer.power_quality {
             power.begin_frame(std::time::Instant::now());
+        }
+        if let Some(update) = &mut self.frame_update {
+            update(&mut self.renderer, std::time::Instant::now())?;
         }
         self.renderer.render(
             scene,

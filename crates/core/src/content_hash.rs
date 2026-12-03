@@ -51,9 +51,7 @@ fn hash_objects(
     }
     if !textures.materials.is_empty() {
         hash.update(b"THREEX-TEXTURES\0");
-        let mut encoded = Vec::new();
-        crate::checkpoint::encode_textures(textures, &mut encoded);
-        hash.update(encoded);
+        crate::checkpoint::write_texture_bytes(textures, |bytes| hash.update(bytes));
     }
     ContentHash(hash.finalize().into())
 }
@@ -154,6 +152,43 @@ mod tests {
             Document::default().content_hash().to_string(),
             "5e531ed1c6e76b4e2ba8d4600cdedc28af6940abe45add0820376ae37b423592"
         );
+    }
+    #[test]
+    fn textured_mesh_golden_vector_with_signed_zero() {
+        use crate::texture_mips::*;
+        use std::sync::Arc;
+        let coarse = vec![0, 127, 255, 255];
+        let material = TextureMaterial {
+            source: [5; 32],
+            layout: MipLayout::new(
+                [1, 1],
+                &[MipDescriptor {
+                    offset: 0,
+                    hash: crate::asset_pages::page_hash(&coarse),
+                }],
+                4,
+            )
+            .unwrap(),
+            coarse,
+        };
+        let vertex = TexturedVertex {
+            position: [-0., 1., 0.5],
+            uv: [0.25, 0.75],
+        };
+        let mut doc = Document::default();
+        doc.set_textures(TextureScene {
+            materials: vec![Arc::new(material)],
+            meshes: vec![Arc::new(TexturedMesh {
+                material: 0,
+                vertices: vec![vertex; 130].into(),
+                indices: [1, 129, 0].into(),
+            })],
+        })
+        .unwrap();
+        let expected = "0e92afff65718804faf700c5d9ff92c65f97dfba8b5e5ee8e8cab7878feb1573";
+        assert_eq!(doc.content_hash().to_string(), expected);
+        let restored = Document::from_checkpoint(&doc.checkpoint().unwrap()).unwrap();
+        assert_eq!(restored.snapshot().content_hash().to_string(), expected);
     }
     #[test]
     fn populated_canonical_golden_vector() {

@@ -12,10 +12,12 @@ mod batch_registration;
 pub use batch_registration::AssetBatchSelection;
 mod dto;
 mod panels;
+mod proposal_selection;
 pub use batch_jobs::{AssetBatchSpec, AssetBatchStatus};
 #[cfg(feature = "native-gpu-smoke")]
 pub use panels::LayoutSavePoint;
 pub use panels::{PanelConfig, WorkspacePanels};
+use proposal_selection::ViewportPick;
 pub mod redraw;
 pub mod surface;
 pub use dto::{EditAction, ErrorDto, IpcReply, IpcRequest, Locale, RetryAdvice, StateDto};
@@ -86,6 +88,8 @@ struct Ingress {
     grants: BTreeMap<String, Grant>,
     stopped: bool,
     batch_panels: BTreeMap<String, String>,
+    proposal_viewports: BTreeMap<String, String>,
+    viewport_picks: BTreeMap<String, ViewportPick>,
 }
 impl Ingress {
     fn batch_owner<'a>(&'a self, caller: &'a str, locale: Locale) -> Result<&'a str, ErrorDto> {
@@ -101,6 +105,8 @@ impl Ingress {
     }
 }
 pub struct IpcHost {
+    saved_store: Arc<DocumentStore>,
+    comparison_slot: Arc<tokio::sync::Semaphore>,
     owner: Mutex<Option<JournalWorker>>,
     client: WorkerClient,
     document: DocumentId,
@@ -272,6 +278,8 @@ impl IpcHost {
         let client = owner.client();
         let ingress = Arc::new(Mutex::new(Ingress {
             batch_panels: BTreeMap::new(),
+            proposal_viewports: BTreeMap::new(),
+            viewport_picks: BTreeMap::new(),
             next: 1,
             grants,
             stopped: false,
@@ -284,6 +292,8 @@ impl IpcHost {
         let wake = scheduler.handle();
         surfaces.set_scene_waker(Arc::new(move || wake.invalidate_all()));
         Ok(Self {
+            saved_store: Arc::new(DocumentStore::new(root)),
+            comparison_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             client,
             owner: Mutex::new(Some(owner)),
             document,
@@ -363,6 +373,7 @@ impl IpcHost {
         ))]
         self.invalidate_batch_pick(label, None)?;
         let result = self.batches.revoke(label);
+        ingress.viewport_picks.remove(label);
         if let Some(grant) = ingress.grants.remove(label)
             && let Some(handle) = grant.surface
         {
@@ -427,32 +438,65 @@ impl IpcHost {
         }
         let request: IpcRequest = serde_json::from_value(payload)
             .map_err(|_| ErrorDto::host("invalid_request", locale))?;
+        if let IpcRequest::ProposalSelection { document_id, .. } = &request {
+            if document_id.parse::<DocumentId>().ok() != Some(self.document) {
+                return Err(ErrorDto::host("document_mismatch", locale));
+            }
+            return self.inspect_proposal_selection(label, locale);
+        }
         let permit = if matches!(&request, IpcRequest::ClearPick { .. }) {
             None
         } else {
             match self.pending.clone().try_acquire_owned() {
                 Ok(permit) => Some(permit),
                 Err(_) => {
-                    #[cfg(all(
-                        feature = "asset-job-dialog",
-                        not(any(target_os = "android", target_os = "ios"))
-                    ))]
                     if matches!(&request, IpcRequest::Pick {document_id, ..} if document_id.parse::<DocumentId>().ok() == Some(self.document))
-                        && let Ok(ingress) = self.ingress.lock()
+                        && let Ok(mut ingress) = self.ingress.lock()
                         && !ingress.stopped
                         && ingress.grants.contains_key(label)
                     {
+                        ingress.viewport_picks.remove(label);
+                        #[cfg(all(
+                            feature = "asset-job-dialog",
+                            not(any(target_os = "android", target_os = "ios"))
+                        ))]
                         self.invalidate_batch_pick(label, None)?;
                     }
                     return Err(ErrorDto::host("queue_full", locale));
                 }
             }
         };
+        if let IpcRequest::SavedChanges { document_id, .. } = &request {
+            if document_id.parse::<DocumentId>().ok() != Some(self.document) {
+                return Err(ErrorDto::host("document_mismatch", locale));
+            }
+            let slot = self
+                .comparison_slot
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ErrorDto::host("queue_full", locale))?;
+            let store = Arc::clone(&self.saved_store);
+            let changes = tauri::async_runtime::spawn_blocking(move || {
+                let _slot = slot;
+                store.latest_saved_changes()
+            })
+            .await
+            .map_err(|_| ErrorDto::host("stopped", locale))?
+            .map_err(|_| ErrorDto::host("saved_changes_unavailable", locale))?;
+            if changes.as_ref().is_some_and(|diff| {
+                diff.document_id.as_ref().and_then(|id| id.parse().ok()) != Some(self.document)
+            }) {
+                return Err(ErrorDto::host("document_mismatch", locale));
+            }
+            return Ok(IpcReply::SavedChanges {
+                changes: changes.map(Box::new),
+            });
+        }
         if let IpcRequest::AssetBatch { document_id, .. }
         | IpcRequest::ListAssetBatches { document_id, .. }
         | IpcRequest::ClearPick { document_id, .. } = &request
         {
-            let ingress = self
+            let mut ingress = self
                 .ingress
                 .lock()
                 .map_err(|_| ErrorDto::host("stopped", locale))?;
@@ -466,6 +510,7 @@ impl IpcHost {
                 return Err(ErrorDto::host("document_mismatch", locale));
             }
             if matches!(request, IpcRequest::ClearPick { .. }) {
+                ingress.viewport_picks.remove(label);
                 #[cfg(all(
                     feature = "asset-job-dialog",
                     not(any(target_os = "android", target_os = "ios"))
@@ -539,7 +584,9 @@ impl IpcHost {
             let hello = matches!(request, IpcRequest::Hello { .. });
             let mut scheduled = false;
             let action = match request {
-                IpcRequest::AssetBatch { .. }
+                IpcRequest::ProposalSelection { .. }
+                | IpcRequest::SavedChanges { .. }
+                | IpcRequest::AssetBatch { .. }
                 | IpcRequest::ListAssetBatches { .. }
                 | IpcRequest::ClearPick { .. } => {
                     unreachable!()
@@ -589,6 +636,14 @@ impl IpcHost {
                     let target = grant
                         .surface
                         .ok_or_else(|| ErrorDto::host("surface_stale", locale))?;
+                    let token = ingress.next;
+                    ingress.viewport_picks.insert(
+                        label.into(),
+                        ViewportPick::Pending {
+                            token,
+                            surface: target,
+                        },
+                    );
                     #[cfg(all(
                         feature = "asset-job-dialog",
                         not(any(target_os = "android", target_os = "ios"))
@@ -635,6 +690,58 @@ impl IpcHost {
                     verify(&document_id)?;
                     edit_permission()?;
                     WorkerAction::Save
+                }
+                IpcRequest::ReviewProposal {
+                    document_id,
+                    base_revision,
+                    selection,
+                    pick_token,
+                    edits,
+                    ..
+                } => {
+                    verify(&document_id)?;
+                    edit_permission()?;
+                    let base_revision = dto::number(&base_revision)
+                        .ok_or_else(|| ErrorDto::host("invalid_request", locale))?;
+                    let (selection, viewport) = if let Some(viewport) =
+                        ingress.proposal_viewport(label)
+                    {
+                        let pick = self
+                            .confirmed_pick(&ingress, viewport)
+                            .filter(|pick| {
+                                selection.is_empty()
+                                    && pick_token.as_deref().and_then(dto::number)
+                                        == Some(pick.token)
+                                    && base_revision == pick.revision
+                            })
+                            .ok_or_else(|| ErrorDto::host("proposal_selection_changed", locale))?;
+                        ([pick.entity].into(), Some(pick.guard()))
+                    } else {
+                        if pick_token.is_some() {
+                            return Err(ErrorDto::host("proposal_selection_changed", locale));
+                        }
+                        (selection.into_iter().collect(), None)
+                    };
+                    WorkerAction::ReviewProposal {
+                        session_id: grant.session.unwrap(),
+                        base_revision,
+                        selection,
+                        edits: edits.into_iter().map(Into::into).collect(),
+                        viewport,
+                    }
+                }
+                IpcRequest::ApproveProposal {
+                    document_id, token, ..
+                } => {
+                    verify(&document_id)?;
+                    edit_permission()?;
+                    WorkerAction::ApproveProposal {
+                        session_id: grant.session.unwrap(),
+                        viewport_required: ingress.proposal_viewport(label).is_some(),
+                        token: token
+                            .parse()
+                            .map_err(|_| ErrorDto::host("invalid_request", locale))?,
+                    }
                 }
                 IpcRequest::Edit {
                     document_id,
@@ -692,23 +799,48 @@ impl IpcHost {
             .result
             .map_err(|failure| ErrorDto::worker(failure, locale))?;
         Ok(match outcome {
+            WorkerOutcome::ProposalReviewed {
+                token,
+                revision,
+                changes,
+            } => IpcReply::ProposalReviewed {
+                token: token.to_string(),
+                revision: revision.to_string(),
+                changes: changes.into_iter().map(Into::into).collect(),
+            },
             WorkerOutcome::Picking {
                 token,
                 status,
                 asset,
                 state,
             } => {
+                use threex_storage::scene_picking::{PickPoll, ScenePickResult};
+                let exact = match &status {
+                    PickPoll::Ready(ScenePickResult::Exact(Some((id, _)))) => {
+                        Some((*id, state.revision))
+                    }
+                    _ => None,
+                };
+                let current = self.publish_viewport_pick(
+                    label,
+                    token,
+                    status == PickPoll::Pending,
+                    exact,
+                    locale,
+                )?;
                 #[cfg(all(
                     feature = "asset-job-dialog",
                     not(any(target_os = "android", target_os = "ios"))
                 ))]
-                self.publish_batch_pick(label, token, asset)?;
+                if current {
+                    self.publish_batch_pick(label, token, asset)?;
+                }
                 #[cfg(not(all(
                     feature = "asset-job-dialog",
                     not(any(target_os = "android", target_os = "ios"))
                 )))]
                 let _ = asset;
-                use threex_storage::scene_picking::{PickPoll, ScenePickResult};
+                let status = if current { status } else { PickPoll::Stale };
                 let (status, hit, unresolved_distance) = match status {
                     PickPoll::Pending => ("pending", None, None),
                     PickPoll::Stale => ("stale", None, None),
@@ -1017,6 +1149,214 @@ mod tests {
                 .len(),
             2
         );
+    }
+    #[test]
+    fn proposal_previews_are_scoped_to_editor_and_revision_and_apply_once() {
+        let t = Temp::new();
+        let a = app(&t);
+        let main = view(&a, "main");
+        let other = view(&a, "panel");
+        let viewer = view(&a, "viewer");
+        let h = hello(&main);
+        let other_hello = hello(&other);
+        let id = &h["state"]["document_id"];
+        ipc(&main, edit(&h, "1", "0", 10)).unwrap();
+        let review = |revision: &str, selection: u32| {
+            json!({"type":"review_proposal","document_id":id,"base_revision":revision,
+                "selection":[selection],"edits":[{"target":10,"position":[4,2,1]}]})
+        };
+        let approve = |result: &Value| json!({"type":"approve_proposal","document_id":id,"token":result["token"]});
+        assert_eq!(
+            ipc(&main, review("1", 20)).unwrap_err()["code"],
+            "invalid_command"
+        );
+        let mut unselected = review("1", 10);
+        unselected["edits"][0]["target"] = json!(20);
+        assert_eq!(
+            ipc(&main, unselected).unwrap_err()["code"],
+            "proposal_outside_selection"
+        );
+        assert_eq!(
+            ipc(&viewer, review("1", 10)).unwrap_err()["code"],
+            "forbidden"
+        );
+        let first = ipc(&main, review("1", 10)).unwrap();
+        assert_eq!(
+            first["changes"][0]["attributes"]["position"]["before"],
+            json!([0.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            first["changes"][0]["attributes"]["position"]["after"],
+            json!([4.0, 2.0, 1.0])
+        );
+        assert_eq!(hello(&main)["state"]["revision"], "1");
+        assert_eq!(
+            ipc(&other, approve(&first)).unwrap_err()["code"],
+            "proposal_unavailable"
+        );
+        assert_eq!(
+            ipc(&viewer, approve(&first)).unwrap_err()["code"],
+            "forbidden"
+        );
+
+        ipc(&other, edit(&other_hello, "1", "1", 20)).unwrap();
+        let stale = ipc(&main, approve(&first)).unwrap_err();
+        assert_eq!(stale["code"], "revision_conflict");
+        assert_eq!(stale["observed_revision"], "2");
+        let replaced = ipc(&main, review("2", 10)).unwrap();
+        let reviewed = ipc(&main, review("2", 10)).unwrap();
+        assert_eq!(
+            ipc(&main, approve(&replaced)).unwrap_err()["code"],
+            "proposal_unavailable"
+        );
+        let approval = approve(&reviewed);
+        assert_eq!(ipc(&main, approval.clone()).unwrap()["revision"], "3");
+        let replay = ipc(&main, approval.clone()).unwrap();
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["state"]["successful_sync_groups"], "3");
+        shutdown(&a);
+        drop(a);
+
+        let a = app(&t);
+        let main = view(&a, "main");
+        assert_eq!(
+            ipc(&main, approval).unwrap_err()["code"],
+            "proposal_unavailable"
+        );
+        assert_eq!(hello(&main)["state"]["revision"], "3");
+        let undo = json!({"type":"edit","document_id":id,"session_id":h["session_id"],
+            "sequence":"3","action":{"type":"undo","expected_revision":"3"}});
+        assert_eq!(ipc(&main, undo).unwrap()["revision"], "4");
+        shutdown(&a);
+        let loaded = DocumentStore::new(&t.0).load().unwrap();
+        assert_eq!(
+            loaded.document.scene().object(10).unwrap().position,
+            [0.; 3]
+        );
+        assert!(loaded.document.scene().object(20).is_some());
+    }
+
+    #[test]
+    fn viewport_proposal_scope_rejects_stale_results_and_surface_replacement() {
+        let t = Temp::new();
+        let a = app(&t);
+        let main = view(&a, "main");
+        let viewport = view(&a, "viewer");
+        let h = hello(&main);
+        let id = &h["state"]["document_id"];
+        let host = a.state::<IpcHost>();
+        let log = Arc::new(Mutex::new(ScheduledLog::default()));
+        ipc(&main, edit(&h, "1", "0", 10)).unwrap();
+        host.bind_proposal_viewport("main", "viewer").unwrap();
+        host.attach_surface("viewer", 1, scheduled_backend(&log), 64, 64)
+            .unwrap();
+        let start = || {
+            let reply = ipc(
+                &viewport,
+                json!({"type":"pick","document_id":id,"origin":[0,0,1],"direction":[0,0,-1]}),
+            )
+            .unwrap();
+            reply["token"].as_str().unwrap().parse::<u64>().unwrap()
+        };
+        let inspect_scope =
+            || ipc(&main, json!({"type":"proposal_selection","document_id":id})).unwrap();
+        let old = start();
+        let current = start();
+        assert!(
+            !host
+                .publish_viewport_pick("viewer", old, false, Some((10, 1)), Locale::En)
+                .unwrap()
+        );
+        assert!(inspect_scope()["selection"].is_null());
+        assert!(
+            host.publish_viewport_pick("viewer", current, false, Some((10, 1)), Locale::En)
+                .unwrap()
+        );
+        assert_eq!(inspect_scope()["selection"]["entity"], 10);
+        let review = |token| {
+            ipc(
+                &main,
+                json!({
+                    "type":"review_proposal","document_id":id,"base_revision":"1",
+                    "pick_token":token,"edits":[{"target":10,"visible":false}],
+                }),
+            )
+        };
+        assert_eq!(
+            review(old.to_string()).unwrap_err()["code"],
+            "proposal_selection_changed"
+        );
+        let reviewed = review(current.to_string()).unwrap();
+        let approve = || {
+            ipc(
+                &main,
+                json!({"type":"approve_proposal","document_id":id,"token":reviewed["token"]}),
+            )
+        };
+        host.attach_surface("viewer", 1, scheduled_backend(&log), 64, 64)
+            .unwrap();
+        assert_eq!(approve().unwrap_err()["code"], "proposal_selection_changed");
+        assert!(inspect_scope()["selection"].is_null());
+
+        let current = start();
+        assert!(
+            host.publish_viewport_pick("viewer", current, false, Some((10, 1)), Locale::En)
+                .unwrap()
+        );
+        let permits = host.pending.clone().try_acquire_many_owned(64).unwrap();
+        let blocked = ipc(
+            &viewport,
+            json!({"type":"pick","document_id":id,"origin":[0,0,1],"direction":[0,0,-1]}),
+        );
+        assert_eq!(blocked.unwrap_err()["code"], "queue_full");
+        assert!(inspect_scope()["selection"].is_null());
+        drop(permits);
+        let current = start();
+        assert!(
+            host.publish_viewport_pick("viewer", current, false, Some((10, 1)), Locale::En)
+                .unwrap()
+        );
+        let token = review(current.to_string()).unwrap()["token"].clone();
+        let apply = json!({"type":"approve_proposal","document_id":id,"token":token});
+        assert_eq!(ipc(&main, apply.clone()).unwrap()["revision"], "2");
+        ipc(&viewport, json!({"type":"clear_pick","document_id":id})).unwrap();
+        let replay = ipc(&main, apply).unwrap();
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["state"]["revision"], "2");
+        assert_eq!(replay["state"]["successful_sync_groups"], "2");
+        shutdown(&a);
+    }
+
+    #[test]
+    fn saved_comparison_is_read_only_scoped_and_survives_restart() {
+        let t = Temp::new();
+        let a = app(&t);
+        let main = view(&a, "main");
+        let viewer = view(&a, "viewer");
+        let h = hello(&main);
+        let id = &h["state"]["document_id"];
+        let compare = json!({"type":"saved_changes","document_id":id});
+        let save = json!({"type":"save","document_id":id});
+        assert!(ipc(&viewer, compare.clone()).unwrap()["changes"].is_null());
+        assert_eq!(ipc(&viewer, save.clone()).unwrap_err()["code"], "forbidden");
+        assert_eq!(
+            ipc(
+                &viewer,
+                json!({"type":"saved_changes","document_id":"other"})
+            )
+            .unwrap_err()["code"],
+            "document_mismatch"
+        );
+        ipc(&main, save.clone()).unwrap();
+        ipc(&main, edit(&h, "1", "0", 42)).unwrap();
+        ipc(&main, save).unwrap();
+        let result = ipc(&viewer, compare.clone()).unwrap();
+        assert_eq!(result["changes"]["details"][0]["id"], 42);
+        shutdown(&a);
+        drop(a);
+        let a = app(&t);
+        assert_eq!(ipc(&view(&a, "viewer"), compare).unwrap(), result);
+        shutdown(&a);
     }
     #[test]
     fn localized_durable_error_dto_is_identical_after_state_change_and_restart() {

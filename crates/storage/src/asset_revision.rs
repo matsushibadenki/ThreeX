@@ -47,14 +47,14 @@ pub(crate) fn read_blob(revision: &Path, page: PageDescriptor) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-struct Staged(PathBuf);
+pub(crate) struct Staged(pub(crate) PathBuf);
 impl Drop for Staged {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
 
-fn stage(directory: &Path, bytes: &[u8]) -> io::Result<Staged> {
+pub(crate) fn stage(directory: &Path, bytes: &[u8]) -> io::Result<Staged> {
     for _ in 0..32 {
         let path = directory.join(format!(
             ".stage-{}-{}",
